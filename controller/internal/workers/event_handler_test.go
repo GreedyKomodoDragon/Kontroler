@@ -39,3 +39,24 @@ func TestEventHandlerQueuesWarningForKontrolerPod(t *testing.T) {
 		t.Fatalf("unexpected queued event: %+v", event)
 	}
 }
+
+func TestEventHandlerFiltersWarningsByWorkerID(t *testing.T) {
+	client := fake.NewSimpleClientset(&v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "task-pod", Namespace: "operator-system",
+			Labels: map[string]string{"managed-by": "kontroler", "kontroler/id": "other-worker"},
+		},
+	})
+	q := queue.NewMemoryQueue(context.Background())
+	handler := NewEventHandler([]queue.Queue{q}, client, "this-worker")
+	handler.HandleAdd(&v1.Event{
+		Type:           v1.EventTypeWarning,
+		InvolvedObject: v1.ObjectReference{Kind: "Pod", Name: "task-pod", Namespace: "operator-system"},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := q.PopWithContext(ctx); err == nil {
+		t.Fatal("warning for another worker's pod was queued")
+	}
+}

@@ -31,12 +31,18 @@ type ResourceEventHandler interface {
 type eventHandler struct {
 	queues    []queue.Queue
 	clientset kubernetes.Interface
+	workerID  string
 }
 
-func NewEventHandler(queues []queue.Queue, clientset kubernetes.Interface) ResourceEventHandler {
+func NewEventHandler(queues []queue.Queue, clientset kubernetes.Interface, workerID ...string) ResourceEventHandler {
+	id := ""
+	if len(workerID) > 0 {
+		id = workerID[0]
+	}
 	return &eventHandler{
 		queues:    queues,
 		clientset: clientset,
+		workerID:  id,
 	}
 }
 
@@ -48,7 +54,7 @@ func (e *eventHandler) HandleAdd(obj interface{}) {
 	}
 
 	// Check if the involved object has required labels and get the pod
-	ok, pod := hasRequiredLabels(&event.InvolvedObject, e.clientset)
+	ok, pod := hasRequiredLabels(&event.InvolvedObject, e.clientset, e.workerID)
 	if !ok || pod == nil {
 		return
 	}
@@ -83,7 +89,7 @@ func (e *eventHandler) HandleUpdate(old, obj interface{}) {
 	}
 
 	// Check if the involved object has required labels and get the pod
-	ok, pod := hasRequiredLabels(&event.InvolvedObject, e.clientset)
+	ok, pod := hasRequiredLabels(&event.InvolvedObject, e.clientset, e.workerID)
 	if !ok || pod == nil {
 		return
 	}
@@ -113,7 +119,7 @@ func (e *eventHandler) getQueueIndex(event *v1.Event) int {
 }
 
 // Update hasRequiredLabels to return both the result and the pod
-func hasRequiredLabels(obj *v1.ObjectReference, clientset kubernetes.Interface) (bool, *v1.Pod) {
+func hasRequiredLabels(obj *v1.ObjectReference, clientset kubernetes.Interface, workerID string) (bool, *v1.Pod) {
 	if obj == nil || obj.Kind != "Pod" {
 		return false, nil
 	}
@@ -136,7 +142,7 @@ func hasRequiredLabels(obj *v1.ObjectReference, clientset kubernetes.Interface) 
 	}
 
 	if managedBy, ok := pod.Labels["managed-by"]; ok && managedBy == "kontroler" {
-		if _, ok := pod.Labels["kontroler/id"]; ok {
+		if id, ok := pod.Labels["kontroler/id"]; ok && (workerID == "" || id == workerID) {
 			return true, pod
 		}
 	}

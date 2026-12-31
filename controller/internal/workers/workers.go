@@ -151,20 +151,23 @@ func (w *worker) claimPoller(ctx context.Context) {
 			}
 
 			for _, c := range claims {
-				c := c
-				metrics.RecordTaskClaim(w.id, "success")
-				metrics.IncClaimed(w.id)
-				atomic.AddInt32(&w.inFlight, 1)
-				w.claimWG.Add(1)
-				go func(cl db.TaskClaim) {
-					defer w.claimWG.Done()
-					defer metrics.DecClaimed(w.id)
-					defer atomic.AddInt32(&w.inFlight, -1)
-					w.processClaim(ctx, cl)
-				}(c)
+				w.startClaim(ctx, c)
 			}
 		}
 	}
+}
+
+func (w *worker) startClaim(ctx context.Context, claim db.TaskClaim) {
+	metrics.RecordTaskClaim(w.id, "success")
+	metrics.IncClaimed(w.id)
+	atomic.AddInt32(&w.inFlight, 1)
+	w.claimWG.Add(1)
+	go func() {
+		defer w.claimWG.Done()
+		defer metrics.DecClaimed(w.id)
+		defer atomic.AddInt32(&w.inFlight, -1)
+		w.processClaim(ctx, claim)
+	}()
 }
 
 // processClaim handles a single claimed task: renew lease, allocate pod, and finalize claim.
@@ -236,14 +239,16 @@ func (w *worker) processClaim(ctx context.Context, c db.TaskClaim) {
 	}
 
 	// finalize claim: set status to running
-	if err := w.dbManager.FinalizeClaimToRunning(ctx, c.TaskRunID, w.id, string(podUID)); err != nil {
+	finalizeCtx, finalizeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer finalizeCancel()
+	if err := w.dbManager.FinalizeClaimToRunning(finalizeCtx, c.TaskRunID, w.id, string(podUID)); err != nil {
 		log.Log.Error(err, "failed to finalize claim to running", "taskRunId", c.TaskRunID)
 		// best-effort: try to delete the created pod to avoid orphaned pods if we can find it
 		if w.clientSet != nil && podUID != "" {
 			// List pods by UID to find the pod name
-			pods, listErr := w.clientSet.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{FieldSelector: "metadata.uid=" + string(podUID)})
+			pods, listErr := w.clientSet.CoreV1().Pods(namespace).List(finalizeCtx, metav1.ListOptions{FieldSelector: "metadata.uid=" + string(podUID)})
 			if listErr == nil && len(pods.Items) > 0 {
-				_ = w.clientSet.CoreV1().Pods(namespace).Delete(ctx, pods.Items[0].Name, metav1.DeleteOptions{})
+				_ = w.clientSet.CoreV1().Pods(namespace).Delete(finalizeCtx, pods.Items[0].Name, metav1.DeleteOptions{})
 			}
 		}
 		return
@@ -544,7 +549,7 @@ func (t *worker) retryFailedTask(ctx context.Context, pod *v1.Pod, dagRunId, tas
 	}
 
 	// Process the claimed task (this will allocate pod and finalize)
-	go t.processClaim(ctx, claim)
+	t.startClaim(ctx, claim)
 
 	if err := t.dbManager.IncrementAttempts(ctx, newTaskRunId); err != nil {
 		log.Log.Error(err, "failed to increment attempts", "taskRunId", newTaskRunId)

@@ -49,8 +49,10 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		// resource not found or other error
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if err := validateWorkerPoolSpec(&wp); err != nil {
-		return ctrl.Result{}, err
+	if wp.DeletionTimestamp.IsZero() {
+		if err := validateWorkerPoolSpec(&wp); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	// default replicas
@@ -153,6 +155,7 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 
 		dep.Spec.Replicas = &replicas
+		dep.Spec.Template.Spec.ServiceAccountName = defaultSA
 		// Pod template
 		var containerImage string
 		if wp.Spec.Image != "" {
@@ -225,7 +228,8 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			dep.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort = port
 		}
 		envs = append(envs,
-			corev1.EnvVar{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}})
+			corev1.EnvVar{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
+			corev1.EnvVar{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}})
 		if secretName := os.Getenv("DB_SSL_SECRET_NAME"); secretName != "" {
 			items := []corev1.KeyToPath{}
 			for _, name := range []string{"DB_SSL_CA_CERT", "DB_SSL_CERT", "DB_SSL_KEY"} {
@@ -277,8 +281,6 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			// service account
 			if pt.ServiceAccountName != "" {
 				dep.Spec.Template.Spec.ServiceAccountName = pt.ServiceAccountName
-			} else if defaultSA != "" {
-				dep.Spec.Template.Spec.ServiceAccountName = defaultSA
 			}
 
 			// automount service account token

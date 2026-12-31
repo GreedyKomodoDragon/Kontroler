@@ -50,6 +50,16 @@ func (r *WorkerPoolReconciler) ensureWorkerRBAC(ctx context.Context, wp *kontrol
 				Resources: []string{"pods/exec"},
 				Verbs:     []string{"create"},
 			},
+			{
+				APIGroups: []string{""},
+				Resources: []string{"persistentvolumeclaims"},
+				Verbs:     []string{"get", "update", "delete"},
+			},
+			{
+				APIGroups: []string{"coordination.k8s.io"},
+				Resources: []string{"leases"},
+				Verbs:     []string{"get", "create", "update"},
+			},
 		}
 		return nil
 	}); err != nil {

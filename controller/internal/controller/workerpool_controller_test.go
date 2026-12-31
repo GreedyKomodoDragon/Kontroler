@@ -65,6 +65,8 @@ var _ = Describe("WorkerPool Controller", func() {
 			}, 5*time.Second, 250*time.Millisecond).Should(Succeed())
 			Expect(dep.Spec.Replicas).NotTo(BeNil())
 			Expect(*dep.Spec.Replicas).To(Equal(int32(1)))
+			Expect(dep.Spec.Template.Spec.ServiceAccountName).To(Equal(resourceName + "-sa"))
+			Expect(dep.Spec.Template.Spec.Containers[0].Env).To(ContainElement(HaveField("Name", "POD_NAME")))
 		})
 
 		It("should propagate database TLS and runtime settings to workers", func() {

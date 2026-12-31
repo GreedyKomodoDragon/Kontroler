@@ -20,13 +20,18 @@ import (
 
 	"github.com/google/uuid"
 	pgxpool "github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	cron "github.com/robfig/cron/v3"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/tools/leaderelection"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 func main() {
@@ -121,23 +126,39 @@ func main() {
 		os.Exit(1)
 	}
 
-	stopWatchers := make(chan struct{})
-	podWatcher, err := dag.NewTaskWatcher(id, namespace, clientset, workers.NewPodEventHandler([]queue.Queue{que}))
-	if err != nil {
-		logf.Log.Error(err, "failed to create task watcher")
+	podName := os.Getenv("POD_NAME")
+	if podName == "" {
+		logf.Log.Error(fmt.Errorf("POD_NAME is required"), "worker pod name is not set")
 		os.Exit(1)
 	}
-	eventWatcher, err := dag.NewEventWatcher(id, namespace, clientset, workers.NewEventHandler([]queue.Queue{que}, clientset))
-	if err != nil {
-		logf.Log.Error(err, "failed to create event watcher")
-		os.Exit(1)
-	}
-	go podWatcher.StartWatching(stopWatchers)
-	go eventWatcher.StartWatching(stopWatchers)
-	go func() {
-		<-ctx.Done()
-		close(stopWatchers)
-	}()
+	go leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
+		Lock: &resourcelock.LeaseLock{
+			LeaseMeta:  metav1.ObjectMeta{Name: "kontroler-worker-outcome-watcher", Namespace: namespace},
+			Client:     clientset.CoordinationV1(),
+			LockConfig: resourcelock.ResourceLockConfig{Identity: podName},
+		},
+		LeaseDuration:   15 * time.Second,
+		RenewDeadline:   10 * time.Second,
+		RetryPeriod:     2 * time.Second,
+		ReleaseOnCancel: true,
+		Callbacks: leaderelection.LeaderCallbacks{
+			OnStartedLeading: func(leaderCtx context.Context) {
+				podWatcher, err := dag.NewTaskWatcher("", namespace, clientset, workers.NewPodEventHandler([]queue.Queue{que}))
+				if err != nil {
+					logf.Log.Error(err, "failed to create task watcher")
+					return
+				}
+				eventWatcher, err := dag.NewEventWatcher(id, namespace, clientset, workers.NewEventHandler([]queue.Queue{que}, clientset))
+				if err != nil {
+					logf.Log.Error(err, "failed to create event watcher")
+					return
+				}
+				go podWatcher.StartWatching(leaderCtx.Done())
+				go eventWatcher.StartWatching(leaderCtx.Done())
+			},
+			OnStoppedLeading: func() { logf.Log.Info("worker watcher leadership stopped") },
+		},
+	})
 
 	var metricsServer *http.Server
 	if enabled, _ := strconv.ParseBool(os.Getenv("WORKER_METRICS_ENABLED")); enabled {
@@ -145,7 +166,7 @@ func main() {
 		if port == "" {
 			port = "9100"
 		}
-		metricsServer = &http.Server{Addr: ":" + port, Handler: promhttp.Handler()}
+		metricsServer = &http.Server{Addr: ":" + port, Handler: promhttp.HandlerFor(prometheus.Gatherers{ctrlmetrics.Registry, prometheus.DefaultGatherer}, promhttp.HandlerOpts{})}
 		go func() {
 			if err := metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				logf.Log.Error(err, "worker metrics server stopped")
@@ -163,6 +184,12 @@ func main() {
 
 	// webhook channel
 	webhookChan := make(chan webhook.WebhookPayload, 10)
+	webhookManager := webhook.NewWebhookManager(webhookChan)
+	go func() {
+		if err := webhookManager.Listen(ctx); err != nil && err != context.Canceled {
+			logf.Log.Error(err, "webhook manager stopped")
+		}
+	}()
 
 	// parse poll duration
 	pollDuration, err := time.ParseDuration(pollDurationStr)

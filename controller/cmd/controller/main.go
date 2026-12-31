@@ -411,7 +411,7 @@ func main() {
 			os.Exit(1)
 		}
 
-		eventListener := workers.NewEventHandler(queues, clientset)
+		eventListener := workers.NewEventHandler(queues, clientset, id)
 		eventWatcher, err := dag.NewEventWatcher(id, workerConfig.Namespace, clientset, eventListener)
 		if err != nil {
 			setupLog.Error(err, "failed to create event watcher", "namespace", workerConfig.Namespace)
@@ -456,6 +456,13 @@ func main() {
 		DbManager: dbDAGManager,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "DagTask")
+		os.Exit(1)
+	}
+	if err = (&controller.WorkerPoolReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "WorkerPool")
 		os.Exit(1)
 	}
 	//+kubebuilder:scaffold:builder

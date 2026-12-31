@@ -29,11 +29,14 @@ type taskWatcher struct {
 }
 
 func NewTaskWatcher(id, namespace string, clientSet *kubernetes.Clientset, resourceEventHandler workers.ResourceEventHandler) (TaskWatcher, error) {
-	labelSelector := labels.Set(map[string]string{
+	selectorLabels := map[string]string{
 		"managed-by":     "kontroler",
 		"kontroler/type": "task",
-		"kontroler/id":   id,
-	}).AsSelector().String()
+	}
+	if id != "" {
+		selectorLabels["kontroler/id"] = id
+	}
+	labelSelector := labels.Set(selectorLabels).AsSelector().String()
 
 	factory := informers.NewSharedInformerFactoryWithOptions(
 		clientSet,
