@@ -20,7 +20,6 @@ import (
 
 	"github.com/google/uuid"
 	pgxpool "github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	cron "github.com/robfig/cron/v3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -116,7 +115,6 @@ func main() {
 	}
 
 	id := uuid.NewString()
-	taskAllocator := workers.NewTaskAllocator(clientset, id)
 
 	// Create a simple in-memory queue for the worker
 	que := queue.NewMemoryQueue(context.Background())
@@ -125,6 +123,12 @@ func main() {
 		logf.Log.Error(fmt.Errorf("POD_NAMESPACE is required"), "worker namespace is not set")
 		os.Exit(1)
 	}
+	workerPoolName := os.Getenv("WORKERPOOL_NAME")
+	if workerPoolName == "" {
+		logf.Log.Error(fmt.Errorf("WORKERPOOL_NAME is required"), "worker pool name is not set")
+		os.Exit(1)
+	}
+	taskAllocator := workers.NewTaskAllocator(clientset, id, workerPoolName)
 
 	podName := os.Getenv("POD_NAME")
 	if podName == "" {
@@ -133,7 +137,7 @@ func main() {
 	}
 	go leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
 		Lock: &resourcelock.LeaseLock{
-			LeaseMeta:  metav1.ObjectMeta{Name: "kontroler-worker-outcome-watcher", Namespace: namespace},
+			LeaseMeta:  metav1.ObjectMeta{Name: workerPoolName, Namespace: namespace},
 			Client:     clientset.CoordinationV1(),
 			LockConfig: resourcelock.ResourceLockConfig{Identity: podName},
 		},
@@ -143,12 +147,12 @@ func main() {
 		ReleaseOnCancel: true,
 		Callbacks: leaderelection.LeaderCallbacks{
 			OnStartedLeading: func(leaderCtx context.Context) {
-				podWatcher, err := dag.NewTaskWatcher("", namespace, clientset, workers.NewPodEventHandler([]queue.Queue{que}))
+				podWatcher, err := dag.NewTaskWatcher("", namespace, clientset, workers.NewPodEventHandler([]queue.Queue{que}), workerPoolName)
 				if err != nil {
 					logf.Log.Error(err, "failed to create task watcher")
 					return
 				}
-				eventWatcher, err := dag.NewEventWatcher(id, namespace, clientset, workers.NewEventHandler([]queue.Queue{que}, clientset))
+				eventWatcher, err := dag.NewEventWatcher(namespace, clientset, workers.NewEventHandler([]queue.Queue{que}, clientset, "", workerPoolName))
 				if err != nil {
 					logf.Log.Error(err, "failed to create event watcher")
 					return
@@ -156,7 +160,10 @@ func main() {
 				go podWatcher.StartWatching(leaderCtx.Done())
 				go eventWatcher.StartWatching(leaderCtx.Done())
 			},
-			OnStoppedLeading: func() { logf.Log.Info("worker watcher leadership stopped") },
+			OnStoppedLeading: func() {
+				logf.Log.Info("worker watcher leadership stopped")
+				cancel()
+			},
 		},
 	})
 
@@ -166,7 +173,7 @@ func main() {
 		if port == "" {
 			port = "9100"
 		}
-		metricsServer = &http.Server{Addr: ":" + port, Handler: promhttp.HandlerFor(prometheus.Gatherers{ctrlmetrics.Registry, prometheus.DefaultGatherer}, promhttp.HandlerOpts{})}
+		metricsServer = &http.Server{Addr: ":" + port, Handler: promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{})}
 		go func() {
 			if err := metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				logf.Log.Error(err, "worker metrics server stopped")

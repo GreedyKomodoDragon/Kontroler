@@ -405,14 +405,14 @@ func main() {
 		// create listeners
 		eventHandler := workers.NewPodEventHandler(queues)
 
-		taskWatcher, err := dag.NewTaskWatcher(id, workerConfig.Namespace, clientset, eventHandler)
+		taskWatcher, err := dag.NewTaskWatcher(id, workerConfig.Namespace, clientset, eventHandler, "")
 		if err != nil {
 			setupLog.Error(err, "failed to create task watcher", "namespace", workerConfig.Namespace)
 			os.Exit(1)
 		}
 
-		eventListener := workers.NewEventHandler(queues, clientset, id)
-		eventWatcher, err := dag.NewEventWatcher(id, workerConfig.Namespace, clientset, eventListener)
+		eventListener := workers.NewEventHandler(queues, clientset, id, "")
+		eventWatcher, err := dag.NewEventWatcher(workerConfig.Namespace, clientset, eventListener)
 		if err != nil {
 			setupLog.Error(err, "failed to create event watcher", "namespace", workerConfig.Namespace)
 			os.Exit(1)

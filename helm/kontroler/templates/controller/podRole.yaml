@@ -18,6 +18,7 @@ rules:
   - delete
   - watch
   - update
+  - patch
 - apiGroups:
   - ""
   resources:

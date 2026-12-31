@@ -29,20 +29,18 @@ type ResourceEventHandler interface {
 }
 
 type eventHandler struct {
-	queues    []queue.Queue
-	clientset kubernetes.Interface
-	workerID  string
+	queues         []queue.Queue
+	clientset      kubernetes.Interface
+	workerID       string
+	workerPoolName string
 }
 
-func NewEventHandler(queues []queue.Queue, clientset kubernetes.Interface, workerID ...string) ResourceEventHandler {
-	id := ""
-	if len(workerID) > 0 {
-		id = workerID[0]
-	}
+func NewEventHandler(queues []queue.Queue, clientset kubernetes.Interface, workerID, workerPoolName string) ResourceEventHandler {
 	return &eventHandler{
-		queues:    queues,
-		clientset: clientset,
-		workerID:  id,
+		queues:         queues,
+		clientset:      clientset,
+		workerID:       workerID,
+		workerPoolName: workerPoolName,
 	}
 }
 
@@ -54,7 +52,7 @@ func (e *eventHandler) HandleAdd(obj interface{}) {
 	}
 
 	// Check if the involved object has required labels and get the pod
-	ok, pod := hasRequiredLabels(&event.InvolvedObject, e.clientset, e.workerID)
+	ok, pod := hasRequiredLabels(&event.InvolvedObject, e.clientset, e.workerID, e.workerPoolName)
 	if !ok || pod == nil {
 		return
 	}
@@ -89,7 +87,7 @@ func (e *eventHandler) HandleUpdate(old, obj interface{}) {
 	}
 
 	// Check if the involved object has required labels and get the pod
-	ok, pod := hasRequiredLabels(&event.InvolvedObject, e.clientset, e.workerID)
+	ok, pod := hasRequiredLabels(&event.InvolvedObject, e.clientset, e.workerID, e.workerPoolName)
 	if !ok || pod == nil {
 		return
 	}
@@ -119,7 +117,7 @@ func (e *eventHandler) getQueueIndex(event *v1.Event) int {
 }
 
 // Update hasRequiredLabels to return both the result and the pod
-func hasRequiredLabels(obj *v1.ObjectReference, clientset kubernetes.Interface, workerID string) (bool, *v1.Pod) {
+func hasRequiredLabels(obj *v1.ObjectReference, clientset kubernetes.Interface, workerID, workerPoolName string) (bool, *v1.Pod) {
 	if obj == nil || obj.Kind != "Pod" {
 		return false, nil
 	}
@@ -142,7 +140,9 @@ func hasRequiredLabels(obj *v1.ObjectReference, clientset kubernetes.Interface, 
 	}
 
 	if managedBy, ok := pod.Labels["managed-by"]; ok && managedBy == "kontroler" {
-		if id, ok := pod.Labels["kontroler/id"]; ok && (workerID == "" || id == workerID) {
+		id, hasID := pod.Labels["kontroler/id"]
+		poolName, hasPoolName := pod.Labels[labelWorkerPool]
+		if hasID && (workerID == "" || id == workerID) && (workerPoolName == "" || (hasPoolName && poolName == workerPoolName)) {
 			return true, pod
 		}
 	}

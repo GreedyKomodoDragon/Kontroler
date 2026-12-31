@@ -19,7 +19,7 @@ func TestEventHandlerQueuesWarningForKontrolerPod(t *testing.T) {
 		},
 	})
 	q := queue.NewMemoryQueue(context.Background())
-	handler := NewEventHandler([]queue.Queue{q}, client)
+	handler := NewEventHandler([]queue.Queue{q}, client, "", "")
 	handler.HandleAdd(&v1.Event{
 		ObjectMeta: metav1.ObjectMeta{Name: "warning"},
 		Type:       v1.EventTypeWarning,
@@ -48,7 +48,7 @@ func TestEventHandlerFiltersWarningsByWorkerID(t *testing.T) {
 		},
 	})
 	q := queue.NewMemoryQueue(context.Background())
-	handler := NewEventHandler([]queue.Queue{q}, client, "this-worker")
+	handler := NewEventHandler([]queue.Queue{q}, client, "this-worker", "")
 	handler.HandleAdd(&v1.Event{
 		Type:           v1.EventTypeWarning,
 		InvolvedObject: v1.ObjectReference{Kind: "Pod", Name: "task-pod", Namespace: "operator-system"},
@@ -58,5 +58,28 @@ func TestEventHandlerFiltersWarningsByWorkerID(t *testing.T) {
 	defer cancel()
 	if _, err := q.PopWithContext(ctx); err == nil {
 		t.Fatal("warning for another worker's pod was queued")
+	}
+}
+
+func TestEventHandlerFiltersWarningsByWorkerPool(t *testing.T) {
+	client := fake.NewSimpleClientset(&v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "task-pod", Namespace: "operator-system",
+			Labels: map[string]string{
+				"managed-by": "kontroler", "kontroler/id": "old-worker", "kontroler/workerpool": "other-pool",
+			},
+		},
+	})
+	q := queue.NewMemoryQueue(context.Background())
+	handler := NewEventHandler([]queue.Queue{q}, client, "", "this-pool")
+	handler.HandleAdd(&v1.Event{
+		Type:           v1.EventTypeWarning,
+		InvolvedObject: v1.ObjectReference{Kind: "Pod", Name: "task-pod", Namespace: "operator-system"},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := q.PopWithContext(ctx); err == nil {
+		t.Fatal("warning for another worker pool's pod was queued")
 	}
 }

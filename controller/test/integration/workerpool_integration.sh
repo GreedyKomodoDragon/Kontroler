@@ -263,7 +263,7 @@ fi
 echo "==> Waiting for a worker to acquire the outcome watcher lease"
 LEASE_HOLDER=""
 for i in {1..30}; do
-  LEASE_HOLDER=$(kubectl -n "$NAMESPACE" get lease kontroler-worker-outcome-watcher -o jsonpath='{.spec.holderIdentity}' 2>/dev/null || true)
+  LEASE_HOLDER=$(kubectl -n "$NAMESPACE" get lease "$WP_NAME" -o jsonpath='{.spec.holderIdentity}' 2>/dev/null || true)
   if [ -n "$LEASE_HOLDER" ]; then
     echo "Outcome watcher lease held by ${LEASE_HOLDER}"
     break

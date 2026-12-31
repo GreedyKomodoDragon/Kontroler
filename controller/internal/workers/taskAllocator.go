@@ -23,6 +23,7 @@ const (
 	labelManagedBy     = "managed-by"
 	labelKontrolerType = "kontroler/type"
 	labelKontrolerID   = "kontroler/id"
+	labelWorkerPool    = "kontroler/workerpool"
 
 	annotationTaskRID   = "kontroler/task-rid"
 	annotationDagRunID  = "kontroler/dagRun-id"
@@ -48,12 +49,17 @@ type TaskAllocator interface {
 }
 
 type taskAllocator struct {
-	clientSet *kubernetes.Clientset
-	id        string
-	podPool   *sync.Pool
+	clientSet      *kubernetes.Clientset
+	id             string
+	workerPoolName string
+	podPool        *sync.Pool
 }
 
-func NewTaskAllocator(clientSet *kubernetes.Clientset, id string) TaskAllocator {
+func NewTaskAllocator(clientSet *kubernetes.Clientset, id string, workerPoolName ...string) TaskAllocator {
+	poolName := ""
+	if len(workerPoolName) > 0 {
+		poolName = workerPoolName[0]
+	}
 	pool := &sync.Pool{
 		New: func() any {
 			return &v1.Pod{
@@ -70,9 +76,10 @@ func NewTaskAllocator(clientSet *kubernetes.Clientset, id string) TaskAllocator 
 	}
 
 	return &taskAllocator{
-		clientSet: clientSet,
-		id:        id,
-		podPool:   pool,
+		clientSet:      clientSet,
+		id:             id,
+		workerPoolName: poolName,
+		podPool:        pool,
 	}
 }
 
@@ -98,6 +105,11 @@ func (t *taskAllocator) allocatePod(ctx context.Context, task *db.Task, dagRunId
 
 	// required metadata
 	pod.ObjectMeta.Labels[labelKontrolerID] = t.id
+	if t.workerPoolName != "" {
+		pod.ObjectMeta.Labels[labelWorkerPool] = t.workerPoolName
+	} else {
+		delete(pod.ObjectMeta.Labels, labelWorkerPool)
+	}
 	pod.ObjectMeta.Annotations[annotationTaskRID] = strconv.Itoa(taskRunId)
 	pod.ObjectMeta.Annotations[annotationDagRunID] = strconv.Itoa(dagRunId)
 	pod.ObjectMeta.Annotations[annotationTaskID] = strconv.Itoa(task.Id)
