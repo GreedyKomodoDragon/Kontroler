@@ -5,14 +5,35 @@ set -euo pipefail
 # Requirements: kind, kubectl, helm, kustomize, docker
 # Run from repository root: ./controller/test/integration/workerpool_integration.sh
 
-KIND_CLUSTER_NAME=${KIND_CLUSTER_NAME:-kind}
-NAMESPACE=default
+KIND_CLUSTER_NAME=${KIND_CLUSTER_NAME:-kontroler-workerpool-e2e}
+export KIND_CLUSTER_NAME
+if kind get clusters | rg -x "$KIND_CLUSTER_NAME" >/dev/null; then
+  echo "ERROR: kind cluster '$KIND_CLUSTER_NAME' already exists; refusing to reuse or delete it"
+  exit 1
+fi
+KIND_KUBECONFIG=$(mktemp -t workerpool-kind-kubeconfig-XXXX)
+rm -f "$KIND_KUBECONFIG"
+export KUBECONFIG="$KIND_KUBECONFIG"
+WP_MANIFEST=""
+DAG_MANIFEST=""
+DAGRUN_MANIFEST=""
+NAMESPACE=operator-system
 WP_NAME=integration-wp
 DEP_NAME=${WP_NAME}-workers
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT_DIR=$(cd "$SCRIPT_DIR/../.." && pwd)
 WORKER_TEST_TAG=${WORKER_TEST_TAG:-itest}
 WORKER_TEST_IMAGE="greedykomodo/kontroler-worker:${WORKER_TEST_TAG}"
+
+cleanup() {
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    docker logs "${KIND_CLUSTER_NAME}-control-plane" 2>&1 | tail -100 >&2 || true
+  fi
+  kind delete cluster --name "$KIND_CLUSTER_NAME" >/dev/null 2>&1 || true
+  rm -f "$KIND_KUBECONFIG" "$WP_MANIFEST" "$DAG_MANIFEST" "$DAGRUN_MANIFEST"
+}
+trap cleanup EXIT
 
 wait_for_rollout() {
   ns="$1"
@@ -61,12 +82,14 @@ metadata:
 spec:
   dagName: dryrun-dag
 EOF
-  if kubectl apply --dry-run=server -f "$tmp" >/dev/null 2>&1; then
-    echo "Admission webhook is reachable"
-    rm -f "$tmp"
-    return 0
-  fi
-  echo "ERROR: admission webhook dry-run failed"
+  for i in {1..30}; do
+    if kubectl apply --dry-run=server -f "$tmp" >/dev/null 2>&1; then
+      echo "Admission webhook is reachable"
+      rm -f "$tmp"
+      return 0
+    fi
+    sleep 2
+  done
   kubectl apply --dry-run=server -f "$tmp" || true
   rm -f "$tmp"
   return 1
@@ -91,7 +114,7 @@ PY
 }
 
 echo "==> Creating kind cluster '${KIND_CLUSTER_NAME}'"
-kind create cluster --name "${KIND_CLUSTER_NAME}" || true
+kind create cluster --name "${KIND_CLUSTER_NAME}" --kubeconfig "$KIND_KUBECONFIG"
 
 echo "==> Building and loading controller image into kind"
 make -C controller docker-build
@@ -138,19 +161,14 @@ if ! kubectl -n operator-system get secret kontroler-db-secret >/dev/null 2>&1; 
   kubectl -n operator-system create secret generic kontroler-db-secret --from-literal=password=postgres >/dev/null
 fi
 
-# Deploy Postgres
-if ! helm ls -q | rg -x "postgres" >/dev/null 2>&1; then
-  echo "==> Deploying test Postgres via Helm"
-  helm repo add bitnami https://charts.bitnami.com/bitnami >/dev/null 2>&1 || true
-  helm upgrade --install postgres bitnami/postgresql \
-    --set auth.postgresPassword=postgres \
-    --set primary.persistence.enabled=false \
-    --wait --timeout 5m
-fi
-kubectl -n default rollout status statefulset/postgres-postgresql --timeout=180s
-
-# Ensure kontroler DB exists
-bash "$ROOT_DIR/scripts/kind-create-db.sh"
+# Start a disposable, lightweight PostgreSQL for the integration run.
+echo "==> Starting test Postgres"
+kubectl -n default create deployment postgres-postgresql \
+  --image=postgres:16-alpine --port=5432
+kubectl -n default set env deployment/postgres-postgresql \
+  POSTGRES_PASSWORD=postgres POSTGRES_DB=kontroler
+kubectl -n default expose deployment postgres-postgresql --port=5432 --target-port=5432
+kubectl -n default rollout status deployment/postgres-postgresql --timeout=180s
 
 # Copy DB password secret into operator-system
 kubectl -n operator-system create secret generic postgres-postgresql --from-literal=postgres-password=postgres --dry-run=client -o yaml | kubectl apply -f -
@@ -170,6 +188,8 @@ helm upgrade --install kontroler "$ROOT_DIR/../helm/kontroler" \
   --set controller.db.ssl.mode=disable \
   --set controller.db.password.secret=postgres-postgresql \
   --set controller.db.password.key=postgres-password \
+  --set controller.config.value.workers.workers[0].namespace=operator-system \
+  --set controller.config.value.workers.workers[0].count=0 \
   --wait --timeout 5m
 
 # Wait for manager deployment (correct name)
@@ -187,18 +207,22 @@ metadata:
   name: ${WP_NAME}
   namespace: ${NAMESPACE}
 spec:
-  replicas: 1
+  replicas: 2
   image: ${WORKER_TEST_IMAGE}
-  podTemplate:
-    serviceAccountName: default
-    nodeSelector:
-      node-role.kubernetes.io/worker: "true"
-  gracefulShutdownSeconds: 30
+  dbSecretRef: postgres-postgresql
+  concurrency:
+    claimBatchSize: 1
+    maxConcurrentClaims: 2
+  lease:
+    ttlSeconds: 20
+  metrics:
+    enabled: true
+    scrapePort: 9101
+  gracefulShutdownSeconds: 10
 EOF
 
 echo "==> Creating WorkerPool"
 kubectl apply -f "$WP_MANIFEST"
-kubectl label node kind-control-plane node-role.kubernetes.io/worker=true --overwrite || true
 
 echo "==> Waiting for generated Deployment to appear"
 for i in {1..60}; do
@@ -208,6 +232,16 @@ for i in {1..60}; do
   fi
   sleep 2
 done
+if [ -z "${POD:-}" ] || [ "${PHASE:-}" != "Running" ]; then
+  echo "ERROR: WorkerPool worker pod did not become Running"
+  kubectl -n "$NAMESPACE" get pods -l workerpool="$WP_NAME" -o wide || true
+  exit 1
+fi
+kubectl -n "$NAMESPACE" rollout status "deployment/${DEP_NAME}" --timeout=120s
+test "$(kubectl -n "$NAMESPACE" get deploy "$DEP_NAME" -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="DB_SSL_MODE")].value}')" = "disable"
+test "$(kubectl -n "$NAMESPACE" get deploy "$DEP_NAME" -o jsonpath='{.spec.template.spec.volumes[?(@.name=="db-ssl")].secret.secretName}')" = "postgresql-client-tls"
+test "$(kubectl -n "$NAMESPACE" get deploy "$DEP_NAME" -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="CLAIM_BATCH_SIZE")].value}')" = "1"
+test "$(kubectl -n "$NAMESPACE" get deploy "$DEP_NAME" -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="WORKER_METRICS_PORT")].value}')" = "9101"
 
 echo "==> Waiting for worker pod to become Running"
 for i in {1..60}; do
@@ -271,13 +305,13 @@ for i in {1..90}; do
   sleep 2
 done
 
-if [ -n "${POD_NAME}" ]; then
-  kubectl -n ${NAMESPACE} wait --for=condition=Succeeded pod/${POD_NAME} --timeout=120s || true
-  echo "==> Task pod logs:"
-  kubectl -n ${NAMESPACE} logs ${POD_NAME} || true
-else
-  echo "Warning: could not find task pod running alpine image"
+if [ -z "${POD_NAME}" ]; then
+  echo "ERROR: scheduler did not create a task pod"
+  exit 1
 fi
+kubectl -n "$NAMESPACE" wait --for=condition=Succeeded "pod/${POD_NAME}" --timeout=120s
+echo "==> Task pod logs:"
+kubectl -n "$NAMESPACE" logs "$POD_NAME"
 
 # delete WorkerPool
 kubectl delete workerpool ${WP_NAME} -n ${NAMESPACE} || true

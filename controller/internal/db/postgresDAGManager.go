@@ -939,7 +939,7 @@ func (p *postgresDAGManager) MarkTaskAsStarted(ctx context.Context, runId int, t
 
 // ClaimTasks atomically claims up to `limit` pending Task_Runs across runs.
 // It sets claimed_by, claimed_at and lease_expires_at and returns the claimed rows.
-func (p *postgresDAGManager) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration) ([]TaskClaim, error) {
+func (p *postgresDAGManager) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration, namespace string) ([]TaskClaim, error) {
 	leaseInterval := fmt.Sprintf("%d seconds", int(leaseTTL.Seconds()))
 
 	rows, err := p.pool.Query(ctx, `
@@ -948,6 +948,10 @@ func (p *postgresDAGManager) ClaimTasks(ctx context.Context, limit int, workerId
 		FROM Task_Runs
 		WHERE status = 'pending' AND (scheduled_start IS NULL OR scheduled_start <= now())
 		AND (claimed_by IS NULL OR lease_expires_at <= now())
+		AND ($4 = '' OR EXISTS (
+			SELECT 1 FROM DAG_Runs dr JOIN DAGs d ON d.dag_id = dr.dag_id
+			WHERE dr.run_id = Task_Runs.run_id AND d.namespace = $4
+		))
 		FOR UPDATE SKIP LOCKED
 		LIMIT $1
 	)
@@ -957,7 +961,7 @@ func (p *postgresDAGManager) ClaimTasks(ctx context.Context, limit int, workerId
 	WHERE tr.task_run_id = c.task_run_id
 	AND tr.status = 'pending'
 	AND (tr.claimed_by IS NULL OR tr.lease_expires_at <= now())
-	RETURNING tr.task_run_id, tr.task_id, tr.run_id;`, limit, workerId, leaseInterval)
+	RETURNING tr.task_run_id, tr.task_id, tr.run_id;`, limit, workerId, leaseInterval, namespace)
 	if err != nil {
 		return nil, err
 	}

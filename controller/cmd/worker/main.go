@@ -4,11 +4,14 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
+	"kontroler-controller/internal/dag"
 	"kontroler-controller/internal/db"
 	"kontroler-controller/internal/object"
 	"kontroler-controller/internal/queue"
@@ -17,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 	pgxpool "github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	cron "github.com/robfig/cron/v3"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -111,6 +115,44 @@ func main() {
 
 	// Create a simple in-memory queue for the worker
 	que := queue.NewMemoryQueue(context.Background())
+	namespace := os.Getenv("POD_NAMESPACE")
+	if namespace == "" {
+		logf.Log.Error(fmt.Errorf("POD_NAMESPACE is required"), "worker namespace is not set")
+		os.Exit(1)
+	}
+
+	stopWatchers := make(chan struct{})
+	podWatcher, err := dag.NewTaskWatcher(id, namespace, clientset, workers.NewPodEventHandler([]queue.Queue{que}))
+	if err != nil {
+		logf.Log.Error(err, "failed to create task watcher")
+		os.Exit(1)
+	}
+	eventWatcher, err := dag.NewEventWatcher(id, namespace, clientset, workers.NewEventHandler([]queue.Queue{que}, clientset))
+	if err != nil {
+		logf.Log.Error(err, "failed to create event watcher")
+		os.Exit(1)
+	}
+	go podWatcher.StartWatching(stopWatchers)
+	go eventWatcher.StartWatching(stopWatchers)
+	go func() {
+		<-ctx.Done()
+		close(stopWatchers)
+	}()
+
+	var metricsServer *http.Server
+	if enabled, _ := strconv.ParseBool(os.Getenv("WORKER_METRICS_ENABLED")); enabled {
+		port := os.Getenv("WORKER_METRICS_PORT")
+		if port == "" {
+			port = "9100"
+		}
+		metricsServer = &http.Server{Addr: ":" + port, Handler: promhttp.Handler()}
+		go func() {
+			if err := metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logf.Log.Error(err, "worker metrics server stopped")
+			}
+		}()
+		defer metricsServer.Shutdown(context.Background())
+	}
 
 	// Create a log store (filesystem by default)
 	logStore, err := object.NewFileSystemLogStore("/tmp/kontroler-logs")
@@ -128,7 +170,7 @@ func main() {
 		pollDuration = 100 * time.Millisecond
 	}
 
-	w := workers.NewWorker(que, logStore, webhookChan, dbManager, clientset, taskAllocator, pollDuration)
+	w := workers.NewWorker(que, logStore, webhookChan, dbManager, clientset, taskAllocator, pollDuration, namespace)
 
 	// Start worker
 	if err := w.Run(ctx); err != nil {

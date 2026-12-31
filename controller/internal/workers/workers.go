@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,29 +46,50 @@ type Worker[T any] interface {
 }
 
 type worker struct {
-	queue           queue.Queue
-	dbManager       db.DBDAGManager
-	clientSet       *kubernetes.Clientset
-	taskAllocator   TaskAllocator
-	logStore        object.LogStore
-	webhookNotifier webhook.WebhookNotifier
-	id              string
-	pollDuration    time.Duration
-	inFlight        int32
+	queue               queue.Queue
+	dbManager           db.DBDAGManager
+	clientSet           *kubernetes.Clientset
+	taskAllocator       TaskAllocator
+	logStore            object.LogStore
+	webhookNotifier     webhook.WebhookNotifier
+	id                  string
+	pollDuration        time.Duration
+	namespace           string
+	maxConcurrentClaims int32
+	claimBatchSize      int
+	leaseTTL            time.Duration
+	claimWG             sync.WaitGroup
+	inFlight            int32
 }
 
 func NewWorker(queue queue.Queue, logStore object.LogStore, webhookChan chan webhook.WebhookPayload,
 	dbManager db.DBDAGManager, clientSet *kubernetes.Clientset, taskAllocator TaskAllocator,
-	pollDuration time.Duration) Worker[*v1.Pod] {
+	pollDuration time.Duration, namespace string) Worker[*v1.Pod] {
+	maxConcurrentClaims := int32(50)
+	if value, err := strconv.Atoi(os.Getenv("MAX_CONCURRENT_CLAIMS")); err == nil && value > 0 {
+		maxConcurrentClaims = int32(value)
+	}
+	batchSize := 5
+	if value, err := strconv.Atoi(os.Getenv("CLAIM_BATCH_SIZE")); err == nil && value > 0 {
+		batchSize = value
+	}
+	leaseTTL := defaultLeaseTTL
+	if value, err := strconv.Atoi(os.Getenv("DEFAULT_LEASE_TTL_SECONDS")); err == nil && value > 0 {
+		leaseTTL = time.Duration(value) * time.Second
+	}
 	return &worker{
-		queue:           queue,
-		logStore:        logStore,
-		webhookNotifier: webhook.NewWebhookNotifier(webhookChan),
-		dbManager:       dbManager,
-		clientSet:       clientSet,
-		taskAllocator:   taskAllocator,
-		id:              uuid.NewString(),
-		pollDuration:    pollDuration,
+		queue:               queue,
+		logStore:            logStore,
+		webhookNotifier:     webhook.NewWebhookNotifier(webhookChan),
+		dbManager:           dbManager,
+		clientSet:           clientSet,
+		taskAllocator:       taskAllocator,
+		id:                  uuid.NewString(),
+		pollDuration:        pollDuration,
+		namespace:           namespace,
+		maxConcurrentClaims: maxConcurrentClaims,
+		claimBatchSize:      batchSize,
+		leaseTTL:            leaseTTL,
 	}
 }
 
@@ -97,8 +120,6 @@ func (w *worker) claimPoller(ctx context.Context) {
 	ticker := time.NewTicker(w.pollDuration)
 	defer ticker.Stop()
 
-	const maxConcurrentClaims = 50
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -106,18 +127,18 @@ func (w *worker) claimPoller(ctx context.Context) {
 		case <-ticker.C:
 			// limit concurrent claim processing to avoid unbounded goroutine growth
 			inFlight := atomic.LoadInt32(&w.inFlight)
-			allowed := maxConcurrentClaims - inFlight
+			allowed := w.maxConcurrentClaims - inFlight
 			if allowed <= 0 {
 				// nothing to do this tick
 				continue
 			}
 
-			limit := claimBatchSize
+			limit := w.claimBatchSize
 			if int32(limit) > allowed {
 				limit = int(allowed)
 			}
 
-			claims, err := w.dbManager.ClaimTasks(ctx, limit, w.id, defaultLeaseTTL)
+			claims, err := w.dbManager.ClaimTasks(ctx, limit, w.id, w.leaseTTL, w.namespace)
 			if err != nil {
 				log.Log.Error(err, "failed to claim tasks")
 				metrics.RecordTaskClaim(w.id, "error")
@@ -134,7 +155,9 @@ func (w *worker) claimPoller(ctx context.Context) {
 				metrics.RecordTaskClaim(w.id, "success")
 				metrics.IncClaimed(w.id)
 				atomic.AddInt32(&w.inFlight, 1)
+				w.claimWG.Add(1)
 				go func(cl db.TaskClaim) {
+					defer w.claimWG.Done()
 					defer metrics.DecClaimed(w.id)
 					defer atomic.AddInt32(&w.inFlight, -1)
 					w.processClaim(ctx, cl)
@@ -154,14 +177,14 @@ func (w *worker) processClaim(ctx context.Context, c db.TaskClaim) {
 
 	// start lease renew goroutine
 	go func() {
-		ticker := time.NewTicker(defaultLeaseTTL / 2)
+		ticker := time.NewTicker(w.leaseTTL / 2)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-renewCtx.Done():
 				return
 			case <-ticker.C:
-				if err := w.dbManager.RenewLease(renewCtx, c.TaskRunID, w.id, defaultLeaseTTL); err != nil {
+				if err := w.dbManager.RenewLease(renewCtx, c.TaskRunID, w.id, w.leaseTTL); err != nil {
 					log.Log.Error(err, "failed to renew lease", "taskRunId", c.TaskRunID)
 					metrics.RecordLeaseRenew(w.id, "error")
 					// abort allocation/finalization on lease renewal failure
@@ -233,11 +256,16 @@ func (w *worker) Run(ctx context.Context) error {
 	log.Log.Info("worker started")
 
 	// start claim poller
-	go w.claimPoller(ctx)
+	w.claimWG.Add(1)
+	go func() {
+		defer w.claimWG.Done()
+		w.claimPoller(ctx)
+	}()
 
 	for {
 		select {
 		case <-ctx.Done():
+			w.claimWG.Wait()
 			return nil
 		default:
 		}
@@ -509,7 +537,7 @@ func (t *worker) retryFailedTask(ctx context.Context, pod *v1.Pod, dagRunId, tas
 	}
 
 	// Claim the new task immediately
-	claim, err := t.dbManager.ClaimTaskByID(ctx, newTaskRunId, t.id, defaultLeaseTTL)
+	claim, err := t.dbManager.ClaimTaskByID(ctx, newTaskRunId, t.id, t.leaseTTL)
 	if err != nil {
 		log.Log.Error(err, "failed to claim retry task")
 		return

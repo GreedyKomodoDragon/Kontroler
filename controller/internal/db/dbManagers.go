@@ -90,7 +90,7 @@ type DBDAGManager interface {
 
 	// Claiming and lease primitives for distributed workers
 	// TaskClaim represents a claimed task run returned from ClaimTasks
-	ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration) ([]TaskClaim, error)
+	ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration, namespace string) ([]TaskClaim, error)
 	RenewLease(ctx context.Context, taskRunId int, workerId string, leaseTTL time.Duration) error
 	FinalizeClaimToRunning(ctx context.Context, taskRunId int, workerId string, podUID string) error
 	RecoverExpiredLeases(ctx context.Context) (int, error)

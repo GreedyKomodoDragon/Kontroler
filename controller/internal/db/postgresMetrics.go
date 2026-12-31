@@ -453,9 +453,9 @@ func (m *metricsPostgresDAGManager) GetTaskRunInfo(ctx context.Context, taskRunI
 }
 
 // ClaimTasks with metrics
-func (m *metricsPostgresDAGManager) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration) ([]TaskClaim, error) {
+func (m *metricsPostgresDAGManager) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration, namespace string) ([]TaskClaim, error) {
 	start := time.Now()
-	result, err := m.postgresDAGManager.ClaimTasks(ctx, limit, workerId, leaseTTL)
+	result, err := m.postgresDAGManager.ClaimTasks(ctx, limit, workerId, leaseTTL, namespace)
 	m.recordQueryMetrics("update", "task_runs", start, err)
 	return result, err
 }

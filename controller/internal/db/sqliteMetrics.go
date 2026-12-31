@@ -473,9 +473,9 @@ func (m *MetricsSqliteDAGManager) GetTaskRunStatus(ctx context.Context, taskRunI
 	return result, err
 }
 
-func (m *MetricsSqliteDAGManager) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration) ([]TaskClaim, error) {
+func (m *MetricsSqliteDAGManager) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration, namespace string) ([]TaskClaim, error) {
 	start := time.Now()
-	result, err := m.sqliteDAGManager.ClaimTasks(ctx, limit, workerId, leaseTTL)
+	result, err := m.sqliteDAGManager.ClaimTasks(ctx, limit, workerId, leaseTTL, namespace)
 	m.recordQueryMetrics("update", "task_runs", start, err)
 	return result, err
 }

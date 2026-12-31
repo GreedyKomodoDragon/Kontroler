@@ -8,7 +8,7 @@ apiVersion: kontroler.greedykomodo/v1alpha1
 kind: WorkerPool
 metadata:
   name: sample-workerpool
-  namespace: default
+  namespace: operator-system
 spec:
   # Desired number of worker replicas
   replicas: 1

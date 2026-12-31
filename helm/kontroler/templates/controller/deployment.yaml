@@ -108,6 +108,10 @@ spec:
             - --leader-elect
             - --configpath={{ printf "%s%s" .Values.controller.config.path  "config.yaml" }}
           env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: LEADER_ELECTION_ID
               value: {{ .Values.controller.leaderElectionID }}
             - name: DB_TYPE
@@ -134,8 +138,14 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.controller.db.password.secret }}
                   key:  {{ .Values.controller.db.password.key }}
+            - name: DB_PASSWORD_SECRET
+              value: {{ .Values.controller.db.password.secret }}
+            - name: DB_PASSWORD_KEY
+              value: {{ .Values.controller.db.password.key }}
             - name: DB_ENDPOINT
               value: {{ .Values.db.postgresql.endpoint }}
+            - name: DB_SSL_SECRET_NAME
+              value: {{ .Values.controller.db.ssl.secret }}
             {{ if .Values.controller.db.ssl.mode }}
             - name: DB_SSL_MODE
               value: {{ .Values.controller.db.ssl.mode }}

@@ -81,7 +81,7 @@ func TestClaimTasks_RespectScheduledStart(t *testing.T) {
 
 	// claim batch of 10
 	worker := uuid.NewString()
-	claimed, err := dm.ClaimTasks(ctx, 10, worker, 60*time.Second)
+	claimed, err := dm.ClaimTasks(ctx, 10, worker, 60*time.Second, "")
 	require.NoError(t, err)
 
 	// ensure only r1 claimed (and not r2)

@@ -790,7 +790,7 @@ func (s *sqliteDAGManager) MarkTaskAsStarted(ctx context.Context, runId, taskId 
 }
 
 // ClaimTasks atomically claims up to `limit` pending Task_Runs (best-effort for SQLite).
-func (s *sqliteDAGManager) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration) ([]TaskClaim, error) {
+func (s *sqliteDAGManager) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration, namespace string) ([]TaskClaim, error) {
 	// Start a transaction to avoid races (SQLite fallback: no SKIP LOCKED)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -804,8 +804,12 @@ func (s *sqliteDAGManager) ClaimTasks(ctx context.Context, limit int, workerId s
 	SELECT task_run_id, task_id, run_id
 	FROM Task_Runs
 	WHERE status = 'pending' AND (scheduled_start IS NULL OR scheduled_start <= datetime('now'))
+	AND (? = '' OR EXISTS (
+		SELECT 1 FROM DAG_Runs dr JOIN DAGs d ON d.dag_id = dr.dag_id
+		WHERE dr.run_id = Task_Runs.run_id AND d.namespace = ?
+	))
 	LIMIT ?
-	`, limit)
+	`, namespace, namespace, limit)
 	if err != nil {
 		return nil, err
 	}

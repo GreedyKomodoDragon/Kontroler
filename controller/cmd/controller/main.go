@@ -188,6 +188,9 @@ func main() {
 	for _, worker := range configController.Workers.Workers {
 		namespaceConfigMap[strings.TrimSpace(worker.Namespace)] = cache.Config{}
 	}
+	if namespace := os.Getenv("POD_NAMESPACE"); namespace != "" {
+		namespaceConfigMap[namespace] = cache.Config{}
+	}
 
 	// Get kubernetes config
 	var config *rest.Config
@@ -395,7 +398,7 @@ func main() {
 			queues[j] = que
 
 			wrkers[currentIndex] = workers.NewWorker(que, logStore, webhookChannel,
-				dbDAGManager, clientset, taskAllocator, pollDuration)
+				dbDAGManager, clientset, taskAllocator, pollDuration, workerConfig.Namespace)
 			currentIndex++
 		}
 

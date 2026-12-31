@@ -90,7 +90,7 @@ func TestClaimTasks_NoDoubleClaim(t *testing.T) {
 			// each worker claims up to 10 tasks with a timeout to avoid hangs
 			ctx2, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			claimed, err := dm.ClaimTasks(ctx2, 10, workerID, 60*time.Second)
+			claimed, err := dm.ClaimTasks(ctx2, 10, workerID, 60*time.Second, "")
 			if err != nil {
 				// record and continue
 				t.Logf("worker %d claim error: %v", i, err)
