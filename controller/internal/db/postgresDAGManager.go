@@ -590,10 +590,13 @@ func (p *postgresDAGManager) MarkSuccessAndGetNextTasks(ctx context.Context, tas
 		var runId int
 		err := tx.QueryRow(ctx, `
 		UPDATE Task_Runs 
-		SET status = 'success' 
-		WHERE task_run_id = $1 
+		SET status = 'success', claimed_by = NULL, claimed_at = NULL, lease_expires_at = NULL
+		WHERE task_run_id = $1 AND status IN ('pending', 'running')
 		RETURNING run_id`, taskRunId).Scan(&runId)
-		if err != nil && err != pgx.ErrNoRows {
+		if err == pgx.ErrNoRows {
+			return ErrTaskRunCompleted
+		}
+		if err != nil {
 			return err
 		}
 
@@ -629,13 +632,21 @@ func (p *postgresDAGManager) MarkSuccessAndGetNextTasks(ctx context.Context, tas
 		}
 
 		var parameters [][]string
-		tasks, parameters, err = p.getNextRunnableTasks(ctx, tx, taskRunId, runId, dagId)
+		tasks, parameters, err = p.getNextRunnableTasks(ctx, tx, runId, dagId)
 		if err != nil {
 			return err
 		}
 
 		if err := p.fetchTaskParameters(ctx, tx, dagId, tasks, parameters); err != nil {
 			return err
+		}
+
+		for _, task := range tasks {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO Task_Runs (run_id, task_id, status, attempts)
+				VALUES ($1, $2, 'pending', 1)`, runId, task.Id); err != nil {
+				return err
+			}
 		}
 
 		return nil
@@ -646,7 +657,7 @@ func (p *postgresDAGManager) MarkSuccessAndGetNextTasks(ctx context.Context, tas
 	return tasks, nil
 }
 
-func (p *postgresDAGManager) getNextRunnableTasks(ctx context.Context, tx pgx.Tx, taskRunId, runId, dagId int) ([]Task, [][]string, error) {
+func (p *postgresDAGManager) getNextRunnableTasks(ctx context.Context, tx pgx.Tx, runId, dagId int) ([]Task, [][]string, error) {
 	dependencyCounts, err := p.getDependencyCounts(ctx, tx, dagId)
 	if err != nil {
 		return nil, nil, err
@@ -657,7 +668,7 @@ func (p *postgresDAGManager) getNextRunnableTasks(ctx context.Context, tx pgx.Tx
 		return nil, nil, err
 	}
 
-	runnableTasks, err := p.getRunnableTasks(ctx, tx, dependencyCounts, metDependencies, taskRunId)
+	runnableTasks, err := p.getRunnableTasks(ctx, tx, dependencyCounts, metDependencies, runId)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -665,7 +676,7 @@ func (p *postgresDAGManager) getNextRunnableTasks(ctx context.Context, tx pgx.Tx
 	return p.getTasksByIds(ctx, tx, runnableTasks, runId)
 }
 
-func (p *postgresDAGManager) getRunnableTasks(ctx context.Context, tx pgx.Tx, dependencyCounts, metDependencies map[int]int, taskRunId int) ([]int, error) {
+func (p *postgresDAGManager) getRunnableTasks(ctx context.Context, tx pgx.Tx, dependencyCounts, metDependencies map[int]int, runId int) ([]int, error) {
 	var runnableTasks []int
 
 	for taskId, totalDeps := range dependencyCounts {
@@ -678,7 +689,7 @@ func (p *postgresDAGManager) getRunnableTasks(ctx context.Context, tx pgx.Tx, de
                 SELECT status
                 FROM Task_Runs
                 WHERE task_id = $1 AND run_id = $2;
-            `, taskId, taskRunId).Scan(&taskStatus)
+            `, taskId, runId).Scan(&taskStatus)
 
 		if err == pgx.ErrNoRows {
 			runnableTasks = append(runnableTasks, taskId)
@@ -1184,12 +1195,16 @@ func (p *postgresDAGManager) ShouldRerun(ctx context.Context, taskRunid int, exi
 
 func (p *postgresDAGManager) MarkTaskAsFailed(ctx context.Context, taskRunId int) error {
 	return p.withTx(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `
+		result, err := tx.Exec(ctx, `
 		UPDATE Task_Runs 
-		SET status = 'failed' 
-		WHERE task_run_id = $1;
-	`, taskRunId); err != nil {
+		SET status = 'failed', claimed_by = NULL, claimed_at = NULL, lease_expires_at = NULL
+		WHERE task_run_id = $1 AND status IN ('pending', 'running');
+	`, taskRunId)
+		if err != nil {
 			return err
+		}
+		if result.RowsAffected() == 0 {
+			return ErrTaskRunCompleted
 		}
 
 		if _, err := tx.Exec(ctx, `
@@ -1464,11 +1479,29 @@ func (p *postgresDAGManager) AddPendingTaskRun(ctx context.Context, runId int, d
 	var taskRunId int
 	if err := p.pool.QueryRow(ctx, `
 	INSERT INTO Task_Runs (run_id, task_id, status, attempts)
-	VALUES ($1, $2, 'pending', 0)
+	VALUES ($1, $2, 'pending', 1)
 	RETURNING task_run_id`, runId, dagTaskId).Scan(&taskRunId); err != nil {
 		return 0, err
 	}
 	return taskRunId, nil
+}
+
+func (p *postgresDAGManager) RetryTaskRun(ctx context.Context, taskRunId int, retryEnv string) (int, error) {
+	var retryID int
+	err := p.pool.QueryRow(ctx, `
+		WITH completed AS (
+			UPDATE Task_Runs
+			SET status = 'failed', claimed_by = NULL, claimed_at = NULL, lease_expires_at = NULL
+			WHERE task_run_id = $1 AND status IN ('pending', 'running')
+			RETURNING run_id, task_id, attempts
+		)
+		INSERT INTO Task_Runs (run_id, task_id, status, attempts, retry_env)
+		SELECT run_id, task_id, 'pending', attempts + 1, $2 FROM completed
+		RETURNING task_run_id`, taskRunId, retryEnv).Scan(&retryID)
+	if err == pgx.ErrNoRows {
+		return 0, ErrTaskRunCompleted
+	}
+	return retryID, err
 }
 
 func (p *postgresDAGManager) GetTaskForRun(ctx context.Context, runId int, dagTaskId int) (Task, string, string, error) {
@@ -1490,6 +1523,7 @@ func (p *postgresDAGManager) GetTaskForRun(ctx context.Context, runId int, dagTa
 	JOIN DAGs d ON dr.dag_id = d.dag_id
 	LEFT JOIN Task_Runs tr ON tr.run_id = dr.run_id AND tr.task_id = dat.dag_task_id
 	WHERE dr.run_id = $1 AND dat.dag_task_id = $2
+	ORDER BY tr.task_run_id DESC
 	LIMIT 1;
 	`, runId, dagTaskId).Scan(&task.Id, &task.Name, &task.Image, &task.Command, &task.Args, &paramNames, &task.ScriptInjectorImage, &script, &podTemplateJSON, &namespace, &pvcName, &retryEnv)
 
@@ -1761,6 +1795,10 @@ func (p *postgresDAGManager) MarkConnectingTasksAsSuspended(ctx context.Context,
 	var taskNames []string
 
 	err := p.withTx(ctx, func(tx pgx.Tx) error {
+		// Serialize replayed failures before checking which downstream tasks already exist.
+		if _, err := tx.Exec(ctx, "UPDATE DAG_Runs SET status = status WHERE run_id = $1", dagRunId); err != nil {
+			return err
+		}
 		// Get all dependent tasks that need to be suspended using recursive CTE
 		rows, err := tx.Query(ctx, `
             WITH RECURSIVE 

@@ -47,6 +47,11 @@ func (r *WorkerPoolReconciler) ensureWorkerRBAC(ctx context.Context, wp *kontrol
 			},
 			{
 				APIGroups: []string{""},
+				Resources: []string{"pods/log"},
+				Verbs:     []string{"get"},
+			},
+			{
+				APIGroups: []string{""},
 				Resources: []string{"pods/exec"},
 				Verbs:     []string{"create"},
 			},

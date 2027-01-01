@@ -108,6 +108,10 @@ spec:
             - --leader-elect
             - --configpath={{ printf "%s%s" .Values.controller.config.path  "config.yaml" }}
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:

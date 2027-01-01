@@ -931,10 +931,13 @@ func (s *sqliteDAGManager) MarkSuccessAndGetNextTasks(ctx context.Context, taskR
 	var runId int
 	err = tx.QueryRowContext(ctx, `
 	UPDATE Task_Runs 
-	SET status = 'success' 
-	WHERE task_run_id = ? 
+	SET status = 'success', claimed_by = NULL, claimed_at = NULL, lease_expires_at = NULL
+	WHERE task_run_id = ? AND status IN ('pending', 'running')
 	RETURNING run_id`, taskRunId).Scan(&runId)
-	if err != nil && err != pgx.ErrNoRows {
+	if err == sql.ErrNoRows {
+		return nil, ErrTaskRunCompleted
+	}
+	if err != nil {
 		return nil, err
 	}
 
@@ -973,13 +976,21 @@ func (s *sqliteDAGManager) MarkSuccessAndGetNextTasks(ctx context.Context, taskR
 		return nil, err
 	}
 
-	tasks, parameters, err := s.getNextRunnableTasks(ctx, tx, taskRunId, runId, dagId)
+	tasks, parameters, err := s.getNextRunnableTasks(ctx, tx, runId, dagId)
 	if err != nil {
 		return nil, err
 	}
 
 	if err := s.fetchTaskParameters(ctx, tx, dagId, tasks, parameters); err != nil {
 		return nil, err
+	}
+
+	for _, task := range tasks {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO Task_Runs (run_id, task_id, status, attempts)
+			VALUES (?, ?, 'pending', 1)`, runId, task.Id); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1000,7 +1011,7 @@ func (s *sqliteDAGManager) getDAGIdFromRun(ctx context.Context, tx *sql.Tx, runI
 	return dagId, err
 }
 
-func (s *sqliteDAGManager) getNextRunnableTasks(ctx context.Context, tx *sql.Tx, taskRunId, runId int, dagId int) ([]Task, [][]string, error) {
+func (s *sqliteDAGManager) getNextRunnableTasks(ctx context.Context, tx *sql.Tx, runId, dagId int) ([]Task, [][]string, error) {
 	dependencyCounts, err := s.getDependencyCounts(ctx, tx, dagId)
 	if err != nil {
 		return nil, nil, err
@@ -1011,7 +1022,7 @@ func (s *sqliteDAGManager) getNextRunnableTasks(ctx context.Context, tx *sql.Tx,
 		return nil, nil, err
 	}
 
-	runnableTasks, err := s.getRunnableTasks(ctx, tx, dependencyCounts, metDependencies, taskRunId)
+	runnableTasks, err := s.getRunnableTasks(ctx, tx, dependencyCounts, metDependencies, runId)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1102,7 +1113,7 @@ func (s *sqliteDAGManager) getTasksByIds(ctx context.Context, tx *sql.Tx, taskId
 	return tasks, parameters, nil
 }
 
-func (s *sqliteDAGManager) getRunnableTasks(ctx context.Context, tx *sql.Tx, dependencyCounts, metDependencies map[int]int, taskRunId int) ([]int, error) {
+func (s *sqliteDAGManager) getRunnableTasks(ctx context.Context, tx *sql.Tx, dependencyCounts, metDependencies map[int]int, runId int) ([]int, error) {
 	var runnableTasks []int
 
 	for taskId, totalDeps := range dependencyCounts {
@@ -1115,7 +1126,7 @@ func (s *sqliteDAGManager) getRunnableTasks(ctx context.Context, tx *sql.Tx, dep
                 SELECT status
                 FROM Task_Runs
                 WHERE task_id = ? AND run_id = ?;
-            `, taskId, taskRunId).Scan(&taskStatus)
+            `, taskId, runId).Scan(&taskStatus)
 
 		if err == sql.ErrNoRows {
 			runnableTasks = append(runnableTasks, taskId)
@@ -1389,12 +1400,20 @@ func (s *sqliteDAGManager) MarkTaskAsFailed(ctx context.Context, taskRunId int) 
 
 	defer tx.Rollback()
 
-	if _, err := tx.Exec(`
+	result, err := tx.ExecContext(ctx, `
 		UPDATE Task_Runs 
-		SET status = 'failed' 
-		WHERE task_run_id = ? ;
-	`, taskRunId); err != nil {
+		SET status = 'failed', claimed_by = NULL, claimed_at = NULL, lease_expires_at = NULL
+		WHERE task_run_id = ? AND status IN ('pending', 'running');
+	`, taskRunId)
+	if err != nil {
 		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrTaskRunCompleted
 	}
 
 	if _, err := tx.Exec(`
@@ -1659,15 +1678,39 @@ func (s *sqliteDAGManager) GetTaskScriptAndInjectorImage(ctx context.Context, ta
 
 func (s *sqliteDAGManager) AddPendingTaskRun(ctx context.Context, runId int, dagTaskId int) (int, error) {
 	var taskRunId int
-	err := s.db.QueryRowContext(ctx, `INSERT INTO Task_Runs (run_id, task_id, status, attempts) VALUES (?, ?, 'pending', 0) RETURNING task_run_id`, runId, dagTaskId).Scan(&taskRunId)
+	err := s.db.QueryRowContext(ctx, `INSERT INTO Task_Runs (run_id, task_id, status, attempts) VALUES (?, ?, 'pending', 1) RETURNING task_run_id`, runId, dagTaskId).Scan(&taskRunId)
 	if err != nil {
 		return 0, err
 	}
 	return taskRunId, nil
 }
 
+func (s *sqliteDAGManager) RetryTaskRun(ctx context.Context, taskRunId int, retryEnv string) (int, error) {
+	var retryID int
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var runID, taskID, attempts int
+		err := tx.QueryRowContext(ctx, `
+			UPDATE Task_Runs
+			SET status = 'failed', claimed_by = NULL, claimed_at = NULL, lease_expires_at = NULL
+			WHERE task_run_id = ? AND status IN ('pending', 'running')
+			RETURNING run_id, task_id, attempts`, taskRunId).Scan(&runID, &taskID, &attempts)
+		if err == sql.ErrNoRows {
+			return ErrTaskRunCompleted
+		}
+		if err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `
+			INSERT INTO Task_Runs (run_id, task_id, status, attempts, retry_env)
+			VALUES (?, ?, 'pending', ?, ?) RETURNING task_run_id`,
+			runID, taskID, attempts+1, retryEnv).Scan(&retryID)
+	})
+	return retryID, err
+}
+
 func (s *sqliteDAGManager) GetTaskForRun(ctx context.Context, runId int, dagTaskId int) (Task, string, string, error) {
 	var task Task
+	var commandJSON, argsJSON []byte
 	var podTemplateJSON *string
 	var script sql.NullString
 	var pvcName sql.NullString
@@ -1684,10 +1727,17 @@ func (s *sqliteDAGManager) GetTaskForRun(ctx context.Context, runId int, dagTask
 	JOIN DAGs d ON dr.dag_id = d.dag_id
 	LEFT JOIN Task_Runs tr ON tr.run_id = dr.run_id AND tr.task_id = dat.dag_task_id
 	WHERE dr.run_id = ? AND dat.dag_task_id = ?
+	ORDER BY tr.task_run_id DESC
 	LIMIT 1;
-	`, runId, dagTaskId).Scan(&task.Id, &task.Name, &task.Image, &task.Command, &task.Args, &paramStr, &task.ScriptInjectorImage, &script, &podTemplateJSON, &namespace, &pvcName, &retryEnv, &dagId)
+	`, runId, dagTaskId).Scan(&task.Id, &task.Name, &task.Image, &commandJSON, &argsJSON, &paramStr, &task.ScriptInjectorImage, &script, &podTemplateJSON, &namespace, &pvcName, &retryEnv, &dagId)
 
 	if err != nil {
+		return Task{}, "", "", err
+	}
+	if err := json.Unmarshal(commandJSON, &task.Command); err != nil {
+		return Task{}, "", "", err
+	}
+	if err := json.Unmarshal(argsJSON, &task.Args); err != nil {
 		return Task{}, "", "", err
 	}
 
@@ -2001,6 +2051,9 @@ func (s *sqliteDAGManager) MarkConnectingTasksAsSuspended(ctx context.Context, d
 		return nil, err
 	}
 	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "UPDATE DAG_Runs SET status = status WHERE run_id = ?", dagRunId); err != nil {
+		return nil, err
+	}
 
 	// Get existing task runs first to avoid duplicates
 	existingRuns, err := tx.QueryContext(ctx, `

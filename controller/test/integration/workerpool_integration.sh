@@ -275,6 +275,7 @@ if [ -z "$LEASE_HOLDER" ]; then
   exit 1
 fi
 kubectl auth can-i --as="system:serviceaccount:${NAMESPACE}:${WP_NAME}-sa" get persistentvolumeclaims -n "$NAMESPACE" | grep -qx yes
+kubectl auth can-i --as="system:serviceaccount:${NAMESPACE}:${WP_NAME}-sa" get pods --subresource=log -n "$NAMESPACE" | grep -qx yes
 
 # simulate ready replica for finalizer flow
 set_deployment_ready_replicas ${NAMESPACE} ${DEP_NAME} 1 || true
@@ -330,6 +331,24 @@ if [ "$TASK_STATUS" != "success" ]; then
   kubectl -n "$NAMESPACE" logs -l workerpool="$WP_NAME" --tail=100 || true
   exit 1
 fi
+
+echo "==> Waiting for task log collection to remove the task pod"
+for i in {1..30}; do
+  TASK_PODS=$(kubectl -n "$NAMESPACE" get pods -l "kontroler/workerpool=${WP_NAME}" -o name)
+  if [ -z "$TASK_PODS" ]; then
+    break
+  fi
+  sleep 2
+done
+if [ -n "$TASK_PODS" ]; then
+  echo "ERROR: task pods remain after log collection: $TASK_PODS"
+  exit 1
+fi
+
+echo "==> Checking task logs on the shared filesystem volume"
+kubectl -n "$NAMESPACE" run workerpool-log-check --image=alpine:3.18 \
+  --restart=Never --attach --rm --pod-running-timeout=120s \
+  --overrides='{"spec":{"containers":[{"name":"workerpool-log-check","image":"alpine:3.18","command":["sh","-c","grep -R -q \"hello from task\" /logs"],"volumeMounts":[{"name":"logs","mountPath":"/logs","readOnly":true}]}],"volumes":[{"name":"logs","persistentVolumeClaim":{"claimName":"kontroler-controller-logs"}}]}}'
 
 # delete WorkerPool
 kubectl delete workerpool ${WP_NAME} -n ${NAMESPACE} || true

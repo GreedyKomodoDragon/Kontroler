@@ -29,6 +29,13 @@ var _ = Describe("WorkerPool Controller", func() {
 		nn := types.NamespacedName{Name: resourceName, Namespace: "default"}
 
 		BeforeEach(func() {
+			oldDBType, wasSet := os.LookupEnv("DB_TYPE")
+			Expect(os.Setenv("DB_TYPE", "postgresql")).To(Succeed())
+			if wasSet {
+				DeferCleanup(os.Setenv, "DB_TYPE", oldDBType)
+			} else {
+				DeferCleanup(os.Unsetenv, "DB_TYPE")
+			}
 			wp := &kontrolerv1alpha1.WorkerPool{
 				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
 				Spec: kontrolerv1alpha1.WorkerPoolSpec{

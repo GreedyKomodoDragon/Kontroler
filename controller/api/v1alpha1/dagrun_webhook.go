@@ -34,6 +34,9 @@ func (r *DagRun) Default(ctx context.Context, obj runtime.Object) error {
 		return fmt.Errorf("expected *DagRun, got %T", obj)
 	}
 	dagrunlog.Info("default", "name", dagRun.Name)
+	if dagRun.Spec.Parameters == nil {
+		dagRun.Spec.Parameters = []ParameterSpec{}
+	}
 	return nil
 }
 

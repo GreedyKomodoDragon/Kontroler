@@ -30,7 +30,6 @@ import (
 
 // Constants for error messages and annotations
 const (
-	kontrolerTaskID      = "kontroler/task-id"
 	kontrolerDagRunID    = "kontroler/dagRun-id"
 	errMsgDagRunID       = "failed to get dag run ID"
 	errMsgWebhookDetails = "failed to get webhook details"
@@ -353,30 +352,24 @@ func (w *worker) handleOutcome(ctx context.Context, pod *v1.Pod, event string, e
 }
 
 func (w *worker) handleSuccessfulTaskRun(ctx context.Context, pod *v1.Pod, taskRunId int) {
-	log.Log.Info("task succeeded", "podUID", pod.UID, "name", pod.Name, "taskRunId", taskRunId)
-
-	w.recordSuccessMetrics(ctx, pod, taskRunId)
-
 	dagRunId, err := w.getDagRunID(pod)
 	if err != nil {
 		log.Log.Error(err, errMsgDagRunID, "pod", pod.Name)
 		return
 	}
-
+	_, err = w.dbManager.MarkSuccessAndGetNextTasks(ctx, taskRunId)
+	if err != nil && !errors.Is(err, db.ErrTaskRunCompleted) {
+		log.Log.Error(err, "failed to record success and enqueue next tasks", "taskRunId", taskRunId)
+		return
+	}
+	if err == nil {
+		w.recordSuccessMetrics(ctx, pod, taskRunId)
+		w.sendSuccessWebhook(ctx, pod, dagRunId, taskRunId)
+	}
+	w.handleDagRunCompletion(ctx, pod, dagRunId)
 	if err := w.deletePod(ctx, pod, false); err != nil {
-		log.Log.Info("pod has already been deleted/handled, skipping", "podUId", pod.UID)
-		return
+		log.Log.Error(err, "failed to delete completed pod", "pod", pod.Name)
 	}
-
-	tasks, err := w.dbManager.MarkSuccessAndGetNextTasks(ctx, taskRunId)
-	if err != nil {
-		log.Log.Error(err, "failed to mark outcome and get next task", "podUID", pod.UID, "name", pod.Name, "event", "add/update")
-		return
-	}
-
-	w.sendSuccessWebhook(ctx, pod, dagRunId, taskRunId)
-
-	w.processNextTasks(ctx, pod, dagRunId, tasks)
 }
 
 func (w *worker) recordSuccessMetrics(ctx context.Context, pod *v1.Pod, taskRunId int) {
@@ -403,17 +396,6 @@ func (w *worker) sendSuccessWebhook(ctx context.Context, pod *v1.Pod, dagRunId, 
 	}
 }
 
-func (w *worker) processNextTasks(ctx context.Context, pod *v1.Pod, dagRunId int, tasks []db.Task) {
-	log.Log.Info("number of tasks", "tasks", len(tasks))
-
-	if len(tasks) == 0 {
-		w.handleDagRunCompletion(ctx, pod, dagRunId)
-		return
-	}
-
-	w.allocateNextTasks(ctx, pod, dagRunId, tasks)
-}
-
 func (w *worker) handleDagRunCompletion(ctx context.Context, pod *v1.Pod, dagRunId int) {
 	complete, err := w.checkIfDagRunIsComplete(ctx, dagRunId)
 	if err != nil {
@@ -430,58 +412,37 @@ func (w *worker) handleDagRunCompletion(ctx context.Context, pod *v1.Pod, dagRun
 	}
 }
 
-func (w *worker) allocateNextTasks(ctx context.Context, pod *v1.Pod, dagRunId int, tasks []db.Task) {
-	for _, task := range tasks {
-		// create pending task run for workers to claim
-		taskRunId, err := w.dbManager.AddPendingTaskRun(ctx, dagRunId, task.Id)
-		if err != nil {
-			log.Log.Error(err, "failed to add pending task run", "dagRun_id", dagRunId, "task_id", task.Id)
-			continue
-		}
-
-		log.Log.Info("enqueued pending task", "taskRunId", taskRunId, "task.Id", task.Id, "task.Name", task.Name)
-	}
-}
-
 func (t *worker) handleFailedTaskRun(ctx context.Context, pod *v1.Pod, taskRunId int) {
-	// Use computePodDurationAndExit to safely obtain exit code without
-	// dereferencing Terminated when it may be nil.
 	_, _, exitPtr := t.computePodDurationAndExit(pod, nil)
-	var exitcode int32 = -1
+	exitcode := int32(-1)
 	if exitPtr != nil {
 		exitcode = *exitPtr
 	}
-
-	t.recordFailureMetrics(ctx, pod, taskRunId)
-
 	dagRunId, err := t.getDagRunID(pod)
 	if err != nil {
 		log.Log.Error(err, errMsgDagRunID, "pod", pod.Name)
 		return
 	}
-
-	if err := t.deletePod(ctx, pod, false); err != nil {
-		if strings.Contains(err.Error(), "not found") {
-			log.Log.Info("pod has already been deleted/handled, skipping", "podUId", pod.UID)
-		} else {
-			log.Log.Error(err, "failed to delete pod in failed,", "podUId", pod.UID)
-			return
-		}
-	}
-
-	// For pods that failed before container start, always attempt a retry
-	ok, err := t.dbManager.ShouldRerun(ctx, taskRunId, exitcode)
+	retry, err := t.dbManager.ShouldRerun(ctx, taskRunId, exitcode)
 	if err != nil {
-		log.Log.Error(err, "failed to determine if pod should be re-ran", "pod", pod.Name)
+		log.Log.Error(err, "failed to determine whether task should retry", "taskRunId", taskRunId)
 		return
 	}
-
-	if !ok {
-		t.handleUnretryablePod(ctx, pod, taskRunId, dagRunId, exitcode)
+	if retry {
+		err = t.retryFailedTask(ctx, pod, taskRunId, exitcode)
+	} else {
+		err = t.handleUnretryablePod(ctx, pod, taskRunId, dagRunId, exitcode)
+	}
+	if err != nil && !errors.Is(err, db.ErrTaskRunCompleted) {
+		log.Log.Error(err, "failed to record task failure", "taskRunId", taskRunId)
 		return
 	}
-
-	t.retryFailedTask(ctx, pod, dagRunId, taskRunId, exitcode)
+	if err == nil {
+		t.recordFailureMetrics(ctx, pod, taskRunId)
+	}
+	if err := t.deletePod(ctx, pod, false); err != nil {
+		log.Log.Error(err, "failed to delete failed pod", "pod", pod.Name)
+	}
 }
 
 func (t *worker) getExitCode(pod *v1.Pod, taskRunId int) int32 {
@@ -511,67 +472,19 @@ func (t *worker) recordFailureMetrics(ctx context.Context, pod *v1.Pod, taskRunI
 	}
 }
 
-func (t *worker) retryFailedTask(ctx context.Context, pod *v1.Pod, dagRunId, taskRunId int, exitcode int32) {
-	// Get DAG and task names for metrics
+func (t *worker) retryFailedTask(ctx context.Context, pod *v1.Pod, taskRunId int, exitcode int32) error {
+	env, err := json.Marshal(pod.Spec.Containers[0].Env)
+	if err != nil {
+		return fmt.Errorf("encode retry environment: %w", err)
+	}
+	retryID, err := t.dbManager.RetryTaskRun(ctx, taskRunId, string(env))
+	if err != nil {
+		return err
+	}
 	dagName, taskName, namespace := t.getTaskRunMetricsInfo(ctx, taskRunId)
-
-	// Record retry metric
 	metrics.RecordTaskRetry(namespace, dagName, taskName, fmt.Sprintf("exit_code_%d", exitcode))
-
-	// Create a new pending task run and save retry env
-	taskId, err := t.getTaskIdFromPod(pod)
-	if err != nil {
-		return
-	}
-
-	newTaskRunId, err := t.dbManager.AddPendingTaskRun(ctx, dagRunId, taskId)
-	if err != nil {
-		log.Log.Error(err, "failed to create pending task run for retry")
-		return
-	}
-
-	// Save retry env (serialize container env to JSON)
-	container := pod.Spec.Containers[0]
-	envs := make([]map[string]string, 0, len(container.Env))
-	for _, e := range container.Env {
-		envs = append(envs, map[string]string{"name": e.Name, "value": e.Value})
-	}
-	b, _ := json.Marshal(envs)
-	if err := t.dbManager.SaveRetryEnv(ctx, newTaskRunId, string(b)); err != nil {
-		log.Log.Error(err, "failed to save retry env")
-	}
-
-	// Claim the new task immediately
-	claim, err := t.dbManager.ClaimTaskByID(ctx, newTaskRunId, t.id, t.leaseTTL)
-	if err != nil {
-		log.Log.Error(err, "failed to claim retry task")
-		return
-	}
-
-	// Process the claimed task (this will allocate pod and finalize)
-	t.startClaim(ctx, claim)
-
-	if err := t.dbManager.IncrementAttempts(ctx, newTaskRunId); err != nil {
-		log.Log.Error(err, "failed to increment attempts", "taskRunId", newTaskRunId)
-	}
-
-	log.Log.Info("retry task created and claimed", "newTaskRunId", newTaskRunId)
-}
-
-func (t *worker) getTaskIdFromPod(pod *v1.Pod) (int, error) {
-	taskIdStr, ok := pod.Annotations[kontrolerTaskID]
-	if !ok {
-		log.Log.Error(fmt.Errorf("missing annotation"), "annotation", kontrolerTaskID, "pod", pod.Name)
-		return 0, fmt.Errorf("missing annotation")
-	}
-
-	taskId, err := strconv.Atoi(taskIdStr)
-	if err != nil {
-		log.Log.Error(fmt.Errorf("failed to convert task id string: %s", taskIdStr), "annotation", kontrolerTaskID, "value", taskIdStr, "pod", pod.Name)
-		return 0, err
-	}
-
-	return taskId, nil
+	log.Log.Info("queued retry task", "taskRunId", retryID)
+	return nil
 }
 
 func (t *worker) createTaskFromPod(ctx context.Context, pod *v1.Pod, taskId int) (*db.Task, error) {
@@ -728,23 +641,27 @@ func (w *worker) writeStatusToDB(ctx context.Context, pod *v1.Pod, stamp *time.T
 	return nil
 }
 
-func (w *worker) handleUnretryablePod(ctx context.Context, pod *v1.Pod, taskRunId, dagRunId int, exitCode int32) {
+func (w *worker) handleUnretryablePod(ctx context.Context, pod *v1.Pod, taskRunId, dagRunId int, exitCode int32) error {
 	log.Log.Info("pod has reached it max backoffLimit or exit code not recoverable", "podUID", pod.UID, "name", pod.Name, "exitCode", exitCode)
 
 	// Get DAG and task names for metrics
 	dagName, taskName, namespace := w.getTaskRunMetricsInfo(ctx, taskRunId)
 
-	if err := w.dbManager.MarkTaskAsFailed(ctx, taskRunId); err != nil {
-		log.Log.Error(err, "failed to mark task as failed", "podUID", pod.UID, "name", pod.Name, "event", "add/update")
+	outcomeErr := w.dbManager.MarkTaskAsFailed(ctx, taskRunId)
+	if outcomeErr != nil && !errors.Is(outcomeErr, db.ErrTaskRunCompleted) {
+		return outcomeErr
 	}
+	newlyFailed := outcomeErr == nil
 
 	// Record metrics for unretryable failure
-	metrics.RecordTaskOutcome(namespace, dagName, taskName, "unretryable")
+	if newlyFailed {
+		metrics.RecordTaskOutcome(namespace, dagName, taskName, "unretryable")
+	}
 
 	webhook, err := w.dbManager.GetWebhookDetails(ctx, dagRunId)
 	if err != nil {
 		log.Log.Error(err, errMsgWebhookDetails, "runId", dagRunId)
-	} else if webhook.URL != "" {
+	} else if newlyFailed && webhook.URL != "" {
 		go w.webhookNotifier.NotifyTaskRun(pod.Spec.Containers[0].Name, "failed", dagRunId, taskRunId, webhook.URL, webhook.VerifySSL)
 	}
 
@@ -758,22 +675,23 @@ func (w *worker) handleUnretryablePod(ctx context.Context, pod *v1.Pod, taskRunI
 		}
 	} else {
 		log.Log.Error(err, "failed to mark connecting tasks as suspended", "taskRunId", taskRunId)
-		return
+		return err
 	}
 
 	complete, err := w.checkIfDagRunIsComplete(ctx, dagRunId)
 	if err != nil {
 		log.Log.Error(err, "failed to check if dag run is complete", "runId", dagRunId)
-		return
+		return err
 	}
 
 	if !complete {
-		return
+		return outcomeErr
 	}
 
 	if err := w.deletePVC(ctx, pod); err != nil {
 		log.Log.Error(err, "failed to delete PVC", "pod", pod.Name, "namespace", pod.Namespace, "dagRunId", dagRunId, "status", pod.Status.Phase)
 	}
+	return outcomeErr
 }
 
 func (t *worker) deletePod(ctx context.Context, pod *v1.Pod, removeFinaliser bool) error {
@@ -839,32 +757,18 @@ func (t *worker) handlePendingTaskRun(ctx context.Context, pod *v1.Pod, taskRunI
 }
 
 func (t *worker) handleConfigError(ctx context.Context, pod *v1.Pod, taskRunId, dagRunId int) {
-	// Config errors are typically unrecoverable, so mark as failed immediately
-	if err := t.dbManager.MarkTaskAsFailed(ctx, taskRunId); err != nil {
-		log.Log.Error(err, "failed to mark config error task as failed", "podUID", pod.UID, "name", pod.Name)
+	if err := t.handleUnretryablePod(ctx, pod, taskRunId, dagRunId, -2); err != nil && !errors.Is(err, db.ErrTaskRunCompleted) {
+		log.Log.Error(err, "failed to record config error", "taskRunId", taskRunId)
+		return
 	}
-
-	// Mark pod as failed
 	if err := t.dbManager.MarkPodStatus(ctx, pod.UID, pod.Name, taskRunId, v1.PodFailed, time.Now(), nil, pod.Namespace); err != nil {
-		log.Log.Error(err, "failed to mark pod status", "podUID", pod.UID, "name", pod.Name, "taskRunId", taskRunId, "status", v1.PodFailed)
+		log.Log.Error(err, "failed to mark pod status", "pod", pod.Name)
+		return
 	}
-
-	// remove finalizer as no logs will be collected
+	// No logs are available from a pod that never started.
 	if err := t.deletePod(ctx, pod, true); err != nil {
-		if !strings.Contains(err.Error(), "not found") {
-			log.Log.Error(err, "failed to delete pod with config error", "podUId", pod.UID)
-		}
+		log.Log.Error(err, "failed to delete pod with config error", "pod", pod.Name)
 	}
-
-	webhook, err := t.dbManager.GetWebhookDetails(ctx, dagRunId)
-	if err != nil {
-		log.Log.Error(err, errMsgWebhookDetails, "runId", dagRunId)
-	} else if webhook.URL != "" {
-		go t.webhookNotifier.NotifyTaskRun(pod.Spec.Containers[0].Name, "failed", dagRunId, taskRunId, webhook.URL, webhook.VerifySSL)
-	}
-
-	// Handle downstream tasks
-	t.handleUnretryablePod(ctx, pod, taskRunId, dagRunId, -2) // -2 for config error
 }
 
 func (t *worker) deletePVC(ctx context.Context, pod *v1.Pod) error {

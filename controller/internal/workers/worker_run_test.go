@@ -47,6 +47,9 @@ func (f *fakeDB) IncrementAttempts(ctx context.Context, taskRunId int) error { r
 func (f *fakeDB) MarkSuccessAndGetNextTasks(ctx context.Context, taskRunId int) ([]db.Task, error) {
 	return nil, nil
 }
+func (f *fakeDB) RetryTaskRun(ctx context.Context, taskRunId int, retryEnv string) (int, error) {
+	return 0, nil
+}
 func (f *fakeDB) MarkDAGRunOutcome(ctx context.Context, dagRunId int, outcome string) error {
 	return nil
 }

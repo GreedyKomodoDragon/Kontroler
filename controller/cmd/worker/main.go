@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"kontroler-controller/internal/config"
 	"kontroler-controller/internal/dag"
 	"kontroler-controller/internal/db"
 	"kontroler-controller/internal/object"
@@ -182,11 +183,17 @@ func main() {
 		defer metricsServer.Shutdown(context.Background())
 	}
 
-	// Create a log store (filesystem by default)
-	logStore, err := object.NewFileSystemLogStore("/tmp/kontroler-logs")
+	logStore, err := object.NewConfiguredLogStore(config.LogStore{
+		StoreType:  os.Getenv("LOG_STORE_TYPE"),
+		FileSystem: config.FileSystemLogStoreConfig{BaseDir: os.Getenv("LOG_DIR")},
+	})
 	if err != nil {
-		logf.Log.Error(err, "failed to create log store (proceeding without log collection)")
-		logStore = nil
+		logf.Log.Error(err, "failed to create log store")
+		os.Exit(1)
+	}
+	if logStore == nil {
+		logf.Log.Error(fmt.Errorf("S3_BUCKETNAME is required"), "log store is not configured")
+		os.Exit(1)
 	}
 
 	// webhook channel

@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	kontrolerv1alpha1 "kontroler-controller/api/v1alpha1"
+	"kontroler-controller/internal/config"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -25,7 +26,8 @@ import (
 // WorkerPoolReconciler reconciles a WorkerPool object
 type WorkerPoolReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme   *runtime.Scheme
+	LogStore config.LogStore
 }
 
 const (
@@ -36,6 +38,7 @@ const (
 //+kubebuilder:rbac:groups=kontroler.greedykomodo,resources=workerpools/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=core,resources=pods/log,verbs=get
 //+kubebuilder:rbac:groups=core,resources=events,verbs=get;list;watch
 //+kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;update;delete
 //+kubebuilder:rbac:groups=core,resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
@@ -399,7 +402,7 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			}
 		}
 
-		return nil
+		return r.configureWorkerLogStore(ctx, &dep.Spec.Template.Spec)
 	})
 
 	if err != nil {
@@ -435,6 +438,9 @@ func validateWorkerPoolSpec(wp *kontrolerv1alpha1.WorkerPool) error {
 	controllerNamespace := os.Getenv("POD_NAMESPACE")
 	if controllerNamespace != "" && wp.Namespace != controllerNamespace {
 		return fmt.Errorf("WorkerPool namespace %q must match controller namespace %q", wp.Namespace, controllerNamespace)
+	}
+	if os.Getenv("DB_TYPE") != "postgresql" {
+		return fmt.Errorf("WorkerPools require PostgreSQL; SQLite workers cannot share the controller database")
 	}
 	return nil
 }

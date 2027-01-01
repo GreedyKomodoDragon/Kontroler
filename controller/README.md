@@ -185,6 +185,21 @@ Notes:
 
 ---
 
+## WorkerPool logs
+
+WorkerPools require PostgreSQL and use an automatically generated service account
+unless a custom account with equivalent permissions is specified.
+
+WorkerPool workers use the controller's configured log backend. Filesystem logs
+reuse its writable PVC mount and log directory; S3 settings and credential Secret
+references are copied from the controller's `manager` container. The controller
+must receive `POD_NAME` and `POD_NAMESPACE` through the downward API, as supplied
+by the Helm chart and Kustomize deployment.
+
+For filesystem logs, the PVC must support mounting from every node where workers
+and the API run. Use a ReadWriteMany volume or S3 when workers span nodes. An
+ephemeral controller log directory cannot be shared with WorkerPool workers.
+
 ## License
 
 Copyright 2024.

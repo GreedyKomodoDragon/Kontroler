@@ -305,6 +305,13 @@ func (m *MetricsSqliteDAGManager) MarkSuccessAndGetNextTasks(ctx context.Context
 	return result, err
 }
 
+func (m *MetricsSqliteDAGManager) RetryTaskRun(ctx context.Context, taskRunId int, retryEnv string) (int, error) {
+	start := time.Now()
+	id, err := m.sqliteDAGManager.RetryTaskRun(ctx, taskRunId, retryEnv)
+	m.recordTransactionMetrics("retry_task_run", start, err)
+	return id, err
+}
+
 func (m *MetricsSqliteDAGManager) MarkDAGRunOutcome(ctx context.Context, dagRunId int, outcome string) error {
 	start := time.Now()
 	err := m.sqliteDAGManager.MarkDAGRunOutcome(ctx, dagRunId, outcome)

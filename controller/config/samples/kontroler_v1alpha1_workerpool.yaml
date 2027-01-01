@@ -1,4 +1,5 @@
 # Sample WorkerPool that uses the worker image built from controller/Dockerfile.worker
+# Requires PostgreSQL and a shared filesystem or S3 log backend.
 # Build & tag the worker image locally before applying:
 #   cd controller
 #   docker build -t greedykomodo/kontroler-worker:latest -f Dockerfile.worker .
@@ -18,7 +19,6 @@ spec:
 
   # Optional: podTemplate will be merged into the generated Deployment's pod spec
   podTemplate:
-    serviceAccountName: default
     nodeSelector:
       # change or remove to match your cluster nodes
       "node-role.kubernetes.io/worker": "true"

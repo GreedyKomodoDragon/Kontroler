@@ -14,6 +14,9 @@ import (
 // Sentinel error returned when a Task_Run row cannot be found.
 var ErrTaskRunNotFound = errors.New("task run not found")
 
+// ErrTaskRunCompleted means another outcome handler already finished this attempt.
+var ErrTaskRunCompleted = errors.New("task run already completed")
+
 type Task struct {
 	Id                  int
 	Name                string
@@ -61,8 +64,10 @@ type DBDAGManager interface {
 	MarkTaskAsStarted(ctx context.Context, runId, taskId int) (int, error)
 	// Mark the outcome of the taskRun
 	IncrementAttempts(ctx context.Context, taskRunId int) error
-	// Within the same transaction, and get next task(s) in the DAG
+	// Mark success and enqueue next tasks in the same transaction, returning those tasks.
 	MarkSuccessAndGetNextTasks(ctx context.Context, taskRunId int) ([]Task, error)
+	// RetryTaskRun atomically finishes a failed attempt and queues its retry.
+	RetryTaskRun(ctx context.Context, taskRunId int, retryEnv string) (int, error)
 	// Update the DAGRun to show the overall outcome
 	MarkDAGRunOutcome(ctx context.Context, dagRunId int, outcome string) error
 	GetDagParameters(ctx context.Context, dagName string) (map[string]*Parameter, error)
@@ -95,7 +100,7 @@ type DBDAGManager interface {
 	FinalizeClaimToRunning(ctx context.Context, taskRunId int, workerId string, podUID string) error
 	RecoverExpiredLeases(ctx context.Context) (int, error)
 
-	// Insert a Task_Runs row with status 'pending' for the given run and dag task id
+	// Queue the first attempt (attempts=1) for the given run and DAG task.
 	AddPendingTaskRun(ctx context.Context, runId int, dagTaskId int) (int, error)
 
 	// GetTaskForRun returns task details for a given run and dag_task_id, the namespace and any retry env JSON

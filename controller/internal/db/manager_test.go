@@ -1527,15 +1527,18 @@ func testDAGManager_Complex_Dag(t *testing.T, dm db.DBDAGManager) {
 
 		tasksSecondOne, err := dm.MarkSuccessAndGetNextTasks(context.Background(), taskRunOne)
 		require.NoError(t, err)
-		require.NotEmpty(t, tasksSecondOne)
+		require.Len(t, tasksSecondOne, 1)
 
 		tasksSecondTwo, err := dm.MarkSuccessAndGetNextTasks(context.Background(), taskRunTwo)
 		require.NoError(t, err)
-		require.NotEmpty(t, tasksSecondTwo)
+		require.Len(t, tasksSecondTwo, 1)
 
 		tasksSecondThree, err := dm.MarkSuccessAndGetNextTasks(context.Background(), taskRunThree)
 		require.NoError(t, err)
-		require.Len(t, tasksSecondThree, 3)
+		require.Len(t, tasksSecondThree, 1)
+		require.ElementsMatch(t, []string{"random-e", "random-i", "random-j"}, []string{
+			tasksSecondOne[0].Name, tasksSecondTwo[0].Name, tasksSecondThree[0].Name,
+		})
 	})
 }
 

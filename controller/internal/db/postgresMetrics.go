@@ -305,6 +305,13 @@ func (m *metricsPostgresDAGManager) MarkSuccessAndGetNextTasks(ctx context.Conte
 	return result, err
 }
 
+func (m *metricsPostgresDAGManager) RetryTaskRun(ctx context.Context, taskRunId int, retryEnv string) (int, error) {
+	start := time.Now()
+	id, err := m.postgresDAGManager.RetryTaskRun(ctx, taskRunId, retryEnv)
+	m.recordTransactionMetrics("retry_task_run", start, err)
+	return id, err
+}
+
 func (m *metricsPostgresDAGManager) MarkDAGRunOutcome(ctx context.Context, dagRunId int, outcome string) error {
 	start := time.Now()
 	err := m.postgresDAGManager.MarkDAGRunOutcome(ctx, dagRunId, outcome)
