@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -14,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	kontrolerv1alpha1 "kontroler-controller/api/v1alpha1"
+	"kontroler-controller/internal/config"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -23,7 +26,8 @@ import (
 // WorkerPoolReconciler reconciles a WorkerPool object
 type WorkerPoolReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme   *runtime.Scheme
+	LogStore config.LogStore
 }
 
 const (
@@ -34,6 +38,9 @@ const (
 //+kubebuilder:rbac:groups=kontroler.greedykomodo,resources=workerpools/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=core,resources=pods/log,verbs=get
+//+kubebuilder:rbac:groups=core,resources=events,verbs=get;list;watch
+//+kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;update;delete
 //+kubebuilder:rbac:groups=core,resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
@@ -45,6 +52,11 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.Get(ctx, req.NamespacedName, &wp); err != nil {
 		// resource not found or other error
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if wp.DeletionTimestamp.IsZero() {
+		if err := validateWorkerPoolSpec(&wp); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	// default replicas
@@ -140,12 +152,14 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	opResult, err := controllerutil.CreateOrUpdate(ctx, r.Client, dep, func() error {
+		dep.Spec.Template.Spec = corev1.PodSpec{}
 		// set owner
 		if err := controllerutil.SetControllerReference(&wp, dep, r.Scheme); err != nil {
 			return err
 		}
 
 		dep.Spec.Replicas = &replicas
+		dep.Spec.Template.Spec.ServiceAccountName = defaultSA
 		// Pod template
 		var containerImage string
 		if wp.Spec.Image != "" {
@@ -155,9 +169,7 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 
 		// default envs and mapping
-		envs := []corev1.EnvVar{
-			{Name: "WORKERPOOL_NAME", Value: wp.Name},
-		}
+		var envs []corev1.EnvVar
 
 		// propagate DB settings from controller environment into worker pods for distributed mode
 		// If the controller is configured with DB envs (via Helm), copy them so workers can connect
@@ -173,8 +185,16 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		if dbUser := os.Getenv("DB_USER"); dbUser != "" {
 			envs = append(envs, corev1.EnvVar{Name: "DB_USER", Value: dbUser})
 		}
-		// DB_PASSWORD via secret reference; prefer env var DB_PASSWORD_SECRET else default to postgres-postgresql
-		secretName := os.Getenv("DB_PASSWORD_SECRET")
+		for _, name := range []string{"DB_SSL_MODE", "DB_SSL_CA_CERT", "DB_SSL_CERT", "DB_SSL_KEY"} {
+			if value := os.Getenv(name); value != "" {
+				envs = append(envs, corev1.EnvVar{Name: name, Value: value})
+			}
+		}
+		// Prefer the pool secret, then the controller's configured secret.
+		secretName := wp.Spec.DBSecretRef
+		if secretName == "" {
+			secretName = os.Getenv("DB_PASSWORD_SECRET")
+		}
 		if secretName == "" {
 			secretName = "postgres-postgresql"
 		}
@@ -190,6 +210,43 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				Key:                  secretKey,
 			}},
 		})
+		dep.Spec.Template.Spec.Containers = []corev1.Container{{
+			Name:            "worker",
+			Image:           containerImage,
+			Env:             envs,
+			Ports:           []corev1.ContainerPort{{ContainerPort: 9100, Name: "metrics"}},
+			ImagePullPolicy: corev1.PullIfNotPresent,
+		}}
+		if wp.Spec.GracefulShutdownSeconds != nil {
+			gracePeriod := int64(*wp.Spec.GracefulShutdownSeconds)
+			dep.Spec.Template.Spec.TerminationGracePeriodSeconds = &gracePeriod
+		}
+		if wp.Spec.Metrics != nil {
+			port := int32(9100)
+			if wp.Spec.Metrics.ScrapePort != nil {
+				port = *wp.Spec.Metrics.ScrapePort
+			}
+			envs = append(envs,
+				corev1.EnvVar{Name: "WORKER_METRICS_ENABLED", Value: strconv.FormatBool(wp.Spec.Metrics.Enabled)},
+				corev1.EnvVar{Name: "WORKER_METRICS_PORT", Value: fmt.Sprintf("%d", port)})
+			dep.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort = port
+		}
+		envs = append(envs,
+			corev1.EnvVar{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
+			corev1.EnvVar{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}})
+		if secretName := os.Getenv("DB_SSL_SECRET_NAME"); secretName != "" {
+			items := []corev1.KeyToPath{}
+			for _, name := range []string{"DB_SSL_CA_CERT", "DB_SSL_CERT", "DB_SSL_KEY"} {
+				if path := os.Getenv(name); path != "" {
+					items = append(items, corev1.KeyToPath{Key: filepath.Base(path), Path: filepath.Base(path)})
+					dep.Spec.Template.Spec.Containers[0].VolumeMounts = append(dep.Spec.Template.Spec.Containers[0].VolumeMounts,
+						corev1.VolumeMount{Name: "db-ssl", MountPath: path, SubPath: filepath.Base(path), ReadOnly: true})
+				}
+			}
+			if len(items) > 0 {
+				dep.Spec.Template.Spec.Volumes = append(dep.Spec.Template.Spec.Volumes, corev1.Volume{Name: "db-ssl", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: secretName, Items: items}}})
+			}
+		}
 
 		if wp.Spec.Concurrency != nil {
 			if wp.Spec.Concurrency.ClaimBatchSize != nil {
@@ -213,17 +270,8 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		// ensure selector matches labels
 		dep.Spec.Selector = &metav1.LabelSelector{MatchLabels: dep.Labels}
 		dep.Spec.Template.ObjectMeta = metav1.ObjectMeta{Labels: dep.Labels}
-		dep.Spec.Template.Spec = corev1.PodSpec{
-			Containers: []corev1.Container{
-				{
-					Name:            "worker",
-					Image:           containerImage,
-					Env:             envs,
-					Ports:           []corev1.ContainerPort{{ContainerPort: 9100, Name: "metrics"}},
-					ImagePullPolicy: corev1.PullIfNotPresent,
-				},
-			},
-		}
+		dep.Spec.Template.Spec.Containers[0].Image = containerImage
+		dep.Spec.Template.Spec.Containers[0].Env = append([]corev1.EnvVar{{Name: "WORKERPOOL_NAME", Value: wp.Name}}, envs...)
 
 		// merge PodTemplate from spec if provided
 		if wp.Spec.PodTemplate != nil {
@@ -237,8 +285,6 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			// service account
 			if pt.ServiceAccountName != "" {
 				dep.Spec.Template.Spec.ServiceAccountName = pt.ServiceAccountName
-			} else if defaultSA != "" {
-				dep.Spec.Template.Spec.ServiceAccountName = defaultSA
 			}
 
 			// automount service account token
@@ -356,7 +402,7 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			}
 		}
 
-		return nil
+		return r.configureWorkerLogStore(ctx, &dep.Spec.Template.Spec)
 	})
 
 	if err != nil {
@@ -386,6 +432,17 @@ func (r *WorkerPoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	log.Info("reconciled workerpool", "name", wp.Name, "result", opResult)
 	return ctrl.Result{}, nil
+}
+
+func validateWorkerPoolSpec(wp *kontrolerv1alpha1.WorkerPool) error {
+	controllerNamespace := os.Getenv("POD_NAMESPACE")
+	if controllerNamespace != "" && wp.Namespace != controllerNamespace {
+		return fmt.Errorf("WorkerPool namespace %q must match controller namespace %q", wp.Namespace, controllerNamespace)
+	}
+	if os.Getenv("DB_TYPE") != "postgresql" {
+		return fmt.Errorf("WorkerPools require PostgreSQL; SQLite workers cannot share the controller database")
+	}
+	return nil
 }
 
 func (r *WorkerPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {

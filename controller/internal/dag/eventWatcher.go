@@ -17,7 +17,7 @@ type eventWatcher struct {
 	informer cache.SharedIndexInformer
 }
 
-func NewEventWatcher(id, namespace string, clientSet *kubernetes.Clientset, resourceEventHandler workers.ResourceEventHandler) (EventWatcher, error) {
+func NewEventWatcher(namespace string, clientSet *kubernetes.Clientset, resourceEventHandler workers.ResourceEventHandler) (EventWatcher, error) {
 	factory := informers.NewSharedInformerFactoryWithOptions(
 		clientSet,
 		30*time.Second,

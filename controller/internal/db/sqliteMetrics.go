@@ -305,6 +305,13 @@ func (m *MetricsSqliteDAGManager) MarkSuccessAndGetNextTasks(ctx context.Context
 	return result, err
 }
 
+func (m *MetricsSqliteDAGManager) RetryTaskRun(ctx context.Context, taskRunId int, retryEnv string) (int, error) {
+	start := time.Now()
+	id, err := m.sqliteDAGManager.RetryTaskRun(ctx, taskRunId, retryEnv)
+	m.recordTransactionMetrics("retry_task_run", start, err)
+	return id, err
+}
+
 func (m *MetricsSqliteDAGManager) MarkDAGRunOutcome(ctx context.Context, dagRunId int, outcome string) error {
 	start := time.Now()
 	err := m.sqliteDAGManager.MarkDAGRunOutcome(ctx, dagRunId, outcome)
@@ -473,9 +480,9 @@ func (m *MetricsSqliteDAGManager) GetTaskRunStatus(ctx context.Context, taskRunI
 	return result, err
 }
 
-func (m *MetricsSqliteDAGManager) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration) ([]TaskClaim, error) {
+func (m *MetricsSqliteDAGManager) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration, namespace string) ([]TaskClaim, error) {
 	start := time.Now()
-	result, err := m.sqliteDAGManager.ClaimTasks(ctx, limit, workerId, leaseTTL)
+	result, err := m.sqliteDAGManager.ClaimTasks(ctx, limit, workerId, leaseTTL, namespace)
 	m.recordQueryMetrics("update", "task_runs", start, err)
 	return result, err
 }

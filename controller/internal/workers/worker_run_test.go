@@ -47,6 +47,9 @@ func (f *fakeDB) IncrementAttempts(ctx context.Context, taskRunId int) error { r
 func (f *fakeDB) MarkSuccessAndGetNextTasks(ctx context.Context, taskRunId int) ([]db.Task, error) {
 	return nil, nil
 }
+func (f *fakeDB) RetryTaskRun(ctx context.Context, taskRunId int, retryEnv string) (int, error) {
+	return 0, nil
+}
 func (f *fakeDB) MarkDAGRunOutcome(ctx context.Context, dagRunId int, outcome string) error {
 	return nil
 }
@@ -112,7 +115,7 @@ func (f *fakeDB) TaskRunExists(ctx context.Context, runId, dagTaskId int) (bool,
 }
 
 // Claim and lease primitives (no-op stubs for worker tests)
-func (f *fakeDB) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration) ([]db.TaskClaim, error) {
+func (f *fakeDB) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration, namespace string) ([]db.TaskClaim, error) {
 	return []db.TaskClaim{}, nil
 }
 
@@ -149,7 +152,7 @@ func TestWorkerProcessesRunningPodAndWritesDB(t *testing.T) {
 	fdb := &fakeDB{}
 	webhookChan := make(chan webhook.WebhookPayload, 1)
 	// create worker with minimal dependencies; clientset and taskAllocator not needed for this test
-	w := NewWorker(q, nil, webhookChan, fdb, nil, nil, 10*time.Millisecond)
+	w := NewWorker(q, nil, webhookChan, fdb, nil, nil, 10*time.Millisecond, "default")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

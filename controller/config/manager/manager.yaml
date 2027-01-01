@@ -91,6 +91,18 @@ spec:
             secretKeyRef:
               name: kontroler-db-secret
               key: password
+        - name: DB_PASSWORD_SECRET
+          value: kontroler-db-secret
+        - name: DB_PASSWORD_KEY
+          value: password
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
         - name: JOB_TTL
           value: "180"
         securityContext:

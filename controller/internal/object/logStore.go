@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"kontroler-controller/internal/config"
+
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
 
@@ -54,6 +56,20 @@ type s3LogStore struct {
 	minPartSize       int
 	streamRetryCount  int
 	streamOpenTimeout time.Duration
+}
+
+func NewConfiguredLogStore(logStoreConfig config.LogStore) (LogStore, error) {
+	switch logStoreConfig.StoreType {
+	case "filesystem":
+		if logStoreConfig.FileSystem.BaseDir == "" {
+			return nil, fmt.Errorf("baseDir is required for filesystem logs")
+		}
+		return NewFileSystemLogStore(logStoreConfig.FileSystem.BaseDir)
+	case "s3":
+		return NewLogStore()
+	default:
+		return nil, fmt.Errorf("unsupported log store type: %s", logStoreConfig.StoreType)
+	}
 }
 
 func NewLogStore() (LogStore, error) {

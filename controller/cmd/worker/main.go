@@ -4,11 +4,15 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
+	"kontroler-controller/internal/config"
+	"kontroler-controller/internal/dag"
 	"kontroler-controller/internal/db"
 	"kontroler-controller/internal/object"
 	"kontroler-controller/internal/queue"
@@ -17,12 +21,17 @@ import (
 
 	"github.com/google/uuid"
 	pgxpool "github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	cron "github.com/robfig/cron/v3"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/client-go/tools/leaderelection"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 func main() {
@@ -107,20 +116,94 @@ func main() {
 	}
 
 	id := uuid.NewString()
-	taskAllocator := workers.NewTaskAllocator(clientset, id)
 
 	// Create a simple in-memory queue for the worker
 	que := queue.NewMemoryQueue(context.Background())
+	namespace := os.Getenv("POD_NAMESPACE")
+	if namespace == "" {
+		logf.Log.Error(fmt.Errorf("POD_NAMESPACE is required"), "worker namespace is not set")
+		os.Exit(1)
+	}
+	workerPoolName := os.Getenv("WORKERPOOL_NAME")
+	if workerPoolName == "" {
+		logf.Log.Error(fmt.Errorf("WORKERPOOL_NAME is required"), "worker pool name is not set")
+		os.Exit(1)
+	}
+	taskAllocator := workers.NewTaskAllocator(clientset, id, workerPoolName)
 
-	// Create a log store (filesystem by default)
-	logStore, err := object.NewFileSystemLogStore("/tmp/kontroler-logs")
+	podName := os.Getenv("POD_NAME")
+	if podName == "" {
+		logf.Log.Error(fmt.Errorf("POD_NAME is required"), "worker pod name is not set")
+		os.Exit(1)
+	}
+	go leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
+		Lock: &resourcelock.LeaseLock{
+			LeaseMeta:  metav1.ObjectMeta{Name: workerPoolName, Namespace: namespace},
+			Client:     clientset.CoordinationV1(),
+			LockConfig: resourcelock.ResourceLockConfig{Identity: podName},
+		},
+		LeaseDuration:   15 * time.Second,
+		RenewDeadline:   10 * time.Second,
+		RetryPeriod:     2 * time.Second,
+		ReleaseOnCancel: true,
+		Callbacks: leaderelection.LeaderCallbacks{
+			OnStartedLeading: func(leaderCtx context.Context) {
+				podWatcher, err := dag.NewTaskWatcher("", namespace, clientset, workers.NewPodEventHandler([]queue.Queue{que}), workerPoolName)
+				if err != nil {
+					logf.Log.Error(err, "failed to create task watcher")
+					return
+				}
+				eventWatcher, err := dag.NewEventWatcher(namespace, clientset, workers.NewEventHandler([]queue.Queue{que}, clientset, "", workerPoolName))
+				if err != nil {
+					logf.Log.Error(err, "failed to create event watcher")
+					return
+				}
+				go podWatcher.StartWatching(leaderCtx.Done())
+				go eventWatcher.StartWatching(leaderCtx.Done())
+			},
+			OnStoppedLeading: func() {
+				logf.Log.Info("worker watcher leadership stopped")
+				cancel()
+			},
+		},
+	})
+
+	var metricsServer *http.Server
+	if enabled, _ := strconv.ParseBool(os.Getenv("WORKER_METRICS_ENABLED")); enabled {
+		port := os.Getenv("WORKER_METRICS_PORT")
+		if port == "" {
+			port = "9100"
+		}
+		metricsServer = &http.Server{Addr: ":" + port, Handler: promhttp.HandlerFor(ctrlmetrics.Registry, promhttp.HandlerOpts{})}
+		go func() {
+			if err := metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logf.Log.Error(err, "worker metrics server stopped")
+			}
+		}()
+		defer metricsServer.Shutdown(context.Background())
+	}
+
+	logStore, err := object.NewConfiguredLogStore(config.LogStore{
+		StoreType:  os.Getenv("LOG_STORE_TYPE"),
+		FileSystem: config.FileSystemLogStoreConfig{BaseDir: os.Getenv("LOG_DIR")},
+	})
 	if err != nil {
-		logf.Log.Error(err, "failed to create log store (proceeding without log collection)")
-		logStore = nil
+		logf.Log.Error(err, "failed to create log store")
+		os.Exit(1)
+	}
+	if logStore == nil {
+		logf.Log.Error(fmt.Errorf("S3_BUCKETNAME is required"), "log store is not configured")
+		os.Exit(1)
 	}
 
 	// webhook channel
 	webhookChan := make(chan webhook.WebhookPayload, 10)
+	webhookManager := webhook.NewWebhookManager(webhookChan)
+	go func() {
+		if err := webhookManager.Listen(ctx); err != nil && err != context.Canceled {
+			logf.Log.Error(err, "webhook manager stopped")
+		}
+	}()
 
 	// parse poll duration
 	pollDuration, err := time.ParseDuration(pollDurationStr)
@@ -128,7 +211,7 @@ func main() {
 		pollDuration = 100 * time.Millisecond
 	}
 
-	w := workers.NewWorker(que, logStore, webhookChan, dbManager, clientset, taskAllocator, pollDuration)
+	w := workers.NewWorker(que, logStore, webhookChan, dbManager, clientset, taskAllocator, pollDuration, namespace)
 
 	// Start worker
 	if err := w.Run(ctx); err != nil {

@@ -305,6 +305,13 @@ func (m *metricsPostgresDAGManager) MarkSuccessAndGetNextTasks(ctx context.Conte
 	return result, err
 }
 
+func (m *metricsPostgresDAGManager) RetryTaskRun(ctx context.Context, taskRunId int, retryEnv string) (int, error) {
+	start := time.Now()
+	id, err := m.postgresDAGManager.RetryTaskRun(ctx, taskRunId, retryEnv)
+	m.recordTransactionMetrics("retry_task_run", start, err)
+	return id, err
+}
+
 func (m *metricsPostgresDAGManager) MarkDAGRunOutcome(ctx context.Context, dagRunId int, outcome string) error {
 	start := time.Now()
 	err := m.postgresDAGManager.MarkDAGRunOutcome(ctx, dagRunId, outcome)
@@ -453,9 +460,9 @@ func (m *metricsPostgresDAGManager) GetTaskRunInfo(ctx context.Context, taskRunI
 }
 
 // ClaimTasks with metrics
-func (m *metricsPostgresDAGManager) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration) ([]TaskClaim, error) {
+func (m *metricsPostgresDAGManager) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration, namespace string) ([]TaskClaim, error) {
 	start := time.Now()
-	result, err := m.postgresDAGManager.ClaimTasks(ctx, limit, workerId, leaseTTL)
+	result, err := m.postgresDAGManager.ClaimTasks(ctx, limit, workerId, leaseTTL, namespace)
 	m.recordQueryMetrics("update", "task_runs", start, err)
 	return result, err
 }

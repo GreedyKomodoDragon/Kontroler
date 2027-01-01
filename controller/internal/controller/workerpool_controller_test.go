@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -28,6 +29,13 @@ var _ = Describe("WorkerPool Controller", func() {
 		nn := types.NamespacedName{Name: resourceName, Namespace: "default"}
 
 		BeforeEach(func() {
+			oldDBType, wasSet := os.LookupEnv("DB_TYPE")
+			Expect(os.Setenv("DB_TYPE", "postgresql")).To(Succeed())
+			if wasSet {
+				DeferCleanup(os.Setenv, "DB_TYPE", oldDBType)
+			} else {
+				DeferCleanup(os.Unsetenv, "DB_TYPE")
+			}
 			wp := &kontrolerv1alpha1.WorkerPool{
 				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
 				Spec: kontrolerv1alpha1.WorkerPoolSpec{
@@ -64,6 +72,72 @@ var _ = Describe("WorkerPool Controller", func() {
 			}, 5*time.Second, 250*time.Millisecond).Should(Succeed())
 			Expect(dep.Spec.Replicas).NotTo(BeNil())
 			Expect(*dep.Spec.Replicas).To(Equal(int32(1)))
+			Expect(dep.Spec.Template.Spec.ServiceAccountName).To(Equal(resourceName + "-sa"))
+			Expect(dep.Spec.Template.Spec.Containers[0].Env).To(ContainElement(HaveField("Name", "POD_NAME")))
+		})
+
+		It("should propagate database TLS and runtime settings to workers", func() {
+			values := map[string]string{
+				"POD_NAMESPACE": "default", "DB_TYPE": "postgresql", "DB_ENDPOINT": "db:5432",
+				"DB_NAME": "kontroler", "DB_USER": "worker", "DB_PASSWORD_SECRET": "worker-db",
+				"DB_PASSWORD_KEY": "password", "DB_SSL_MODE": "verify-full",
+				"DB_SSL_SECRET_NAME": "db-tls", "DB_SSL_CA_CERT": "/etc/kontroler/ssl/ca.crt",
+			}
+			old := map[string]string{}
+			for key, value := range values {
+				old[key] = os.Getenv(key)
+				Expect(os.Setenv(key, value)).To(Succeed())
+			}
+			defer func() {
+				for key, value := range old {
+					if value == "" {
+						_ = os.Unsetenv(key)
+					} else {
+						_ = os.Setenv(key, value)
+					}
+				}
+			}()
+			wp := &kontrolerv1alpha1.WorkerPool{}
+			Expect(k8sClient.Get(ctx, nn, wp)).To(Succeed())
+			wp.Spec.Metrics = &struct {
+				Enabled    bool   `json:"enabled,omitempty"`
+				ScrapePort *int32 `json:"scrapePort,omitempty"`
+			}{Enabled: false, ScrapePort: ptrInt32(9101)}
+			wp.Spec.GracefulShutdownSeconds = ptrInt32(15)
+			Expect(k8sClient.Update(ctx, wp)).To(Succeed())
+
+			reconciler := &WorkerPoolReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: nn})
+			Expect(err).NotTo(HaveOccurred())
+			dep := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: resourceName + "-workers", Namespace: "default"}, dep)).To(Succeed())
+			container := dep.Spec.Template.Spec.Containers[0]
+			env := map[string]corev1.EnvVar{}
+			for _, item := range container.Env {
+				env[item.Name] = item
+			}
+			Expect(env["DB_PASSWORD"].ValueFrom.SecretKeyRef.Name).To(Equal("worker-db"))
+			Expect(env["DB_PASSWORD"].ValueFrom.SecretKeyRef.Key).To(Equal("password"))
+			Expect(env["DB_SSL_MODE"].Value).To(Equal("verify-full"))
+			Expect(env["WORKER_METRICS_ENABLED"].Value).To(Equal("false"))
+			Expect(env["WORKER_METRICS_PORT"].Value).To(Equal("9101"))
+			Expect(*dep.Spec.Template.Spec.TerminationGracePeriodSeconds).To(Equal(int64(15)))
+			Expect(env["POD_NAMESPACE"].ValueFrom.FieldRef.FieldPath).To(Equal("metadata.namespace"))
+			Expect(container.VolumeMounts).To(ContainElement(HaveField("MountPath", "/etc/kontroler/ssl/ca.crt")))
+			Expect(dep.Spec.Template.Spec.Volumes).To(ContainElement(HaveField("Name", "db-ssl")))
+		})
+
+		It("rejects WorkerPools outside the controller namespace", func() {
+			old, wasSet := os.LookupEnv("POD_NAMESPACE")
+			Expect(os.Setenv("POD_NAMESPACE", "operator-system")).To(Succeed())
+			defer func() {
+				if wasSet {
+					_ = os.Setenv("POD_NAMESPACE", old)
+				} else {
+					_ = os.Unsetenv("POD_NAMESPACE")
+				}
+			}()
+			Expect(validateWorkerPoolSpec(&kontrolerv1alpha1.WorkerPool{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}})).To(MatchError(ContainSubstring("must match controller namespace")))
 		})
 
 		It("should merge PodTemplate into generated Deployment", func() {

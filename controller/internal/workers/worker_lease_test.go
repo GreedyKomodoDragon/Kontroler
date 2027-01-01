@@ -46,6 +46,9 @@ func (f *fakeDBLease) IncrementAttempts(ctx context.Context, taskRunId int) erro
 func (f *fakeDBLease) MarkSuccessAndGetNextTasks(ctx context.Context, taskRunId int) ([]db.Task, error) {
 	return nil, nil
 }
+func (f *fakeDBLease) RetryTaskRun(ctx context.Context, taskRunId int, retryEnv string) (int, error) {
+	return 0, nil
+}
 func (f *fakeDBLease) MarkDAGRunOutcome(ctx context.Context, dagRunId int, outcome string) error {
 	return nil
 }
@@ -110,7 +113,7 @@ func (f *fakeDBLease) TaskRunExists(ctx context.Context, runId, dagTaskId int) (
 }
 
 // Claim/lease primitives
-func (f *fakeDBLease) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration) ([]db.TaskClaim, error) {
+func (f *fakeDBLease) ClaimTasks(ctx context.Context, limit int, workerId string, leaseTTL time.Duration, namespace string) ([]db.TaskClaim, error) {
 	return nil, nil
 }
 
@@ -167,7 +170,7 @@ func TestRenewLeaseCalledDuringSlowAllocation(t *testing.T) {
 	alloc := &fakeAllocator{delay: 700 * time.Millisecond} // longer than defaultLeaseTTL so renew should happen
 	q := queue.NewMemoryQueue(context.Background())
 	webhookChan := make(chan webhook.WebhookPayload, 1)
-	wIface := NewWorker(q, nil, webhookChan, fdb, nil, alloc, 10*time.Millisecond)
+	wIface := NewWorker(q, nil, webhookChan, fdb, nil, alloc, 10*time.Millisecond, "default")
 	w := wIface.(*worker)
 
 	// run processClaim directly with a fake claim

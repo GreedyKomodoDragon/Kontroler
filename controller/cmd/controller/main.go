@@ -188,6 +188,9 @@ func main() {
 	for _, worker := range configController.Workers.Workers {
 		namespaceConfigMap[strings.TrimSpace(worker.Namespace)] = cache.Config{}
 	}
+	if namespace := os.Getenv("POD_NAMESPACE"); namespace != "" {
+		namespaceConfigMap[namespace] = cache.Config{}
+	}
 
 	// Get kubernetes config
 	var config *rest.Config
@@ -302,7 +305,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	logStore, err := createLogStore(configController.LogStore)
+	logStore, err := object.NewConfiguredLogStore(configController.LogStore)
 	if err != nil {
 		setupLog.Error(err, "failed to connect to object store")
 		os.Exit(1)
@@ -395,21 +398,21 @@ func main() {
 			queues[j] = que
 
 			wrkers[currentIndex] = workers.NewWorker(que, logStore, webhookChannel,
-				dbDAGManager, clientset, taskAllocator, pollDuration)
+				dbDAGManager, clientset, taskAllocator, pollDuration, workerConfig.Namespace)
 			currentIndex++
 		}
 
 		// create listeners
 		eventHandler := workers.NewPodEventHandler(queues)
 
-		taskWatcher, err := dag.NewTaskWatcher(id, workerConfig.Namespace, clientset, eventHandler)
+		taskWatcher, err := dag.NewTaskWatcher(id, workerConfig.Namespace, clientset, eventHandler, "")
 		if err != nil {
 			setupLog.Error(err, "failed to create task watcher", "namespace", workerConfig.Namespace)
 			os.Exit(1)
 		}
 
-		eventListener := workers.NewEventHandler(queues, clientset)
-		eventWatcher, err := dag.NewEventWatcher(id, workerConfig.Namespace, clientset, eventListener)
+		eventListener := workers.NewEventHandler(queues, clientset, id, "")
+		eventWatcher, err := dag.NewEventWatcher(workerConfig.Namespace, clientset, eventListener)
 		if err != nil {
 			setupLog.Error(err, "failed to create event watcher", "namespace", workerConfig.Namespace)
 			os.Exit(1)
@@ -453,6 +456,14 @@ func main() {
 		DbManager: dbDAGManager,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "DagTask")
+		os.Exit(1)
+	}
+	if err = (&controller.WorkerPoolReconciler{
+		Client:   mgr.GetClient(),
+		Scheme:   mgr.GetScheme(),
+		LogStore: configController.LogStore,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "WorkerPool")
 		os.Exit(1)
 	}
 	//+kubebuilder:scaffold:builder
@@ -545,15 +556,4 @@ func main() {
 	// Wait for all goroutines to finish
 	wg.Wait()
 	setupLog.Info("graceful shutdown completed")
-}
-
-func createLogStore(logStoreConfig config.LogStore) (object.LogStore, error) {
-	switch logStoreConfig.StoreType {
-	case "filesystem":
-		return object.NewFileSystemLogStore(logStoreConfig.FileSystem.BaseDir)
-	case "s3":
-		return object.NewLogStore()
-	default:
-		return nil, fmt.Errorf("unsupported log store type: %s", logStoreConfig.StoreType)
-	}
 }

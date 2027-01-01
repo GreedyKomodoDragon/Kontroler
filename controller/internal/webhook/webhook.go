@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -127,10 +126,6 @@ func (w *webhookManager) SendWebhook(url string, payload []byte) error {
 }
 
 func (w *webhookManager) Listen(ctx context.Context) error {
-	defer func() {
-		closeChannel(w.webhookChan) // Graceful channel closure
-	}()
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -165,13 +160,4 @@ func (w *webhookManager) Listen(ctx context.Context) error {
 			log.Log.Info("Webhook sent successfully", "url", payload.URL)
 		}
 	}
-}
-
-func closeChannel(ch chan WebhookPayload) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Log.Error(errors.New("panic recovered"), "Attempt to close already closed channel")
-		}
-	}()
-	close(ch)
 }

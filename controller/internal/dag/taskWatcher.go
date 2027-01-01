@@ -28,12 +28,18 @@ type taskWatcher struct {
 	informer cache.SharedIndexInformer
 }
 
-func NewTaskWatcher(id, namespace string, clientSet *kubernetes.Clientset, resourceEventHandler workers.ResourceEventHandler) (TaskWatcher, error) {
-	labelSelector := labels.Set(map[string]string{
+func NewTaskWatcher(id, namespace string, clientSet *kubernetes.Clientset, resourceEventHandler workers.ResourceEventHandler, workerPoolName string) (TaskWatcher, error) {
+	selectorLabels := map[string]string{
 		"managed-by":     "kontroler",
 		"kontroler/type": "task",
-		"kontroler/id":   id,
-	}).AsSelector().String()
+	}
+	if id != "" {
+		selectorLabels["kontroler/id"] = id
+	}
+	if workerPoolName != "" {
+		selectorLabels["kontroler/workerpool"] = workerPoolName
+	}
+	labelSelector := labels.Set(selectorLabels).AsSelector().String()
 
 	factory := informers.NewSharedInformerFactoryWithOptions(
 		clientSet,
