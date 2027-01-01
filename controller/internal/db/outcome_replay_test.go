@@ -38,8 +38,74 @@ func TestTaskOutcomeReplay(t *testing.T) {
 					testTaskOutcomeReplay(t, manager, outcome)
 				})
 			}
+			for _, outcome := range []string{"success", "retry", "failure-recovery"} {
+				t.Run("suspension-"+outcome, func(t *testing.T) {
+					testTaskSuspensionOutcome(t, manager, outcome)
+				})
+			}
 		})
 	}
+}
+
+func testTaskSuspensionOutcome(t *testing.T, manager db.DBDAGManager, outcome string) {
+	ctx := context.Background()
+	namespace := uuid.NewString()
+	dag := &v1alpha1.DAG{
+		ObjectMeta: metav1.ObjectMeta{Name: namespace},
+		Spec: v1alpha1.DAGSpec{Task: []v1alpha1.TaskSpec{
+			{Name: "first", Image: "alpine", Command: []string{"true"}},
+			{Name: "other", Image: "alpine", Command: []string{"true"}},
+			{Name: "next", Image: "alpine", Command: []string{"true"}, RunAfter: []string{"first", "other"}},
+		}},
+	}
+	require.NoError(t, manager.InsertDAG(ctx, dag, namespace))
+	runID, err := manager.CreateDAGRun(ctx, namespace, &v1alpha1.DagRunSpec{DagName: dag.Name},
+		map[string]v1alpha1.ParameterSpec{}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, manager.DeleteDagRun(context.Background(), runID)) })
+	tasks, err := manager.GetStartingTasks(ctx, dag.Name, runID)
+	require.NoError(t, err)
+	require.Len(t, tasks, 2)
+	var firstID, otherID int
+	for _, task := range tasks {
+		id, err := manager.AddPendingTaskRun(ctx, runID, task.Id)
+		require.NoError(t, err)
+		if task.Name == "first" {
+			firstID = id
+		} else {
+			otherID = id
+		}
+	}
+	var retryID int
+	switch outcome {
+	case "success":
+		_, err = manager.MarkSuccessAndGetNextTasks(ctx, firstID)
+	case "retry":
+		retryID, err = manager.RetryTaskRun(ctx, firstID, "[]")
+	case "failure-recovery":
+		err = manager.MarkTaskAsFailed(ctx, firstID)
+	}
+	require.NoError(t, err)
+	require.ErrorIs(t, manager.MarkTaskAsFailed(ctx, firstID), db.ErrTaskRunCompleted)
+	names, err := manager.MarkConnectingTasksAsSuspended(ctx, runID, firstID)
+	require.NoError(t, err)
+	if outcome == "failure-recovery" {
+		require.Equal(t, []string{"next"}, names, "resume a final failure whose suspension was interrupted")
+		names, err = manager.MarkConnectingTasksAsSuspended(ctx, runID, firstID)
+		require.NoError(t, err)
+		require.Empty(t, names)
+		return
+	}
+	require.Empty(t, names, "a successful or superseded attempt must not suspend successors")
+	if retryID != 0 {
+		_, err = manager.MarkSuccessAndGetNextTasks(ctx, retryID)
+		require.NoError(t, err)
+	}
+	_, err = manager.MarkSuccessAndGetNextTasks(ctx, otherID)
+	require.NoError(t, err)
+	claims, err := manager.ClaimTasks(ctx, 10, "worker", time.Minute, namespace)
+	require.NoError(t, err)
+	require.Len(t, claims, 1, "the fan-in successor must remain runnable")
 }
 
 func testTaskOutcomeReplay(t *testing.T, manager db.DBDAGManager, outcome string) {

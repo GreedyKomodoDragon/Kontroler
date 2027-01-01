@@ -25,12 +25,24 @@ func TestWorkerPoolLogStorage(t *testing.T) {
 	for _, tt := range []struct {
 		name, storeType, mountPath string
 		persistent, wantError      bool
+		parentMount, readOnly      bool
+		existing                   string
 	}{
 		{name: "shared filesystem", storeType: "filesystem", mountPath: "/logs", persistent: true},
 		{name: "nested log directory", storeType: "filesystem", mountPath: "/", persistent: true},
 		{name: "sibling directory", storeType: "filesystem", mountPath: "/logs-other", persistent: true, wantError: true},
 		{name: "ephemeral logs", storeType: "filesystem", mountPath: "/logs", wantError: true},
 		{name: "s3 secret references", storeType: "s3"},
+		{name: "most specific PVC", storeType: "filesystem", mountPath: "/logs", persistent: true, parentMount: true},
+		{name: "ephemeral mount shadows PVC", storeType: "filesystem", mountPath: "/logs", parentMount: true, wantError: true},
+		{name: "read-only mount shadows PVC", storeType: "filesystem", mountPath: "/logs", persistent: true,
+			parentMount: true, readOnly: true, wantError: true},
+		{name: "reuse template entries", storeType: "filesystem", mountPath: "/logs", persistent: true, existing: "matching"},
+		{name: "reuse template volume", storeType: "filesystem", mountPath: "/logs", persistent: true, existing: "volume-only"},
+		{name: "conflicting template volume", storeType: "filesystem", mountPath: "/logs", persistent: true,
+			existing: "conflicting-volume", wantError: true},
+		{name: "conflicting template mount", storeType: "filesystem", mountPath: "/logs", persistent: true,
+			existing: "conflicting-mount", wantError: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			credential := corev1.EnvVar{Name: "AWS_SECRET_ACCESS_KEY", ValueFrom: &corev1.EnvVarSource{
@@ -38,7 +50,7 @@ func TestWorkerPoolLogStorage(t *testing.T) {
 					LocalObjectReference: corev1.LocalObjectReference{Name: "s3-creds"}, Key: "secret-key",
 				},
 			}}
-			mount := corev1.VolumeMount{Name: "logs", MountPath: tt.mountPath, SubPath: "kontroler"}
+			mount := corev1.VolumeMount{Name: "logs", MountPath: tt.mountPath, SubPath: "kontroler", ReadOnly: tt.readOnly}
 			volume := corev1.Volume{Name: "logs"}
 			if tt.persistent {
 				volume.PersistentVolumeClaim = &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "shared-logs"}
@@ -55,12 +67,34 @@ func TestWorkerPoolLogStorage(t *testing.T) {
 					}},
 				},
 			}
+			nonRoot := true
+			pod.Spec.SecurityContext = &corev1.PodSecurityContext{RunAsNonRoot: &nonRoot}
+			if tt.parentMount {
+				pod.Spec.Containers[0].VolumeMounts = append([]corev1.VolumeMount{{Name: "parent", MountPath: "/"}}, mount)
+				pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
+					Name: "parent", VolumeSource: corev1.VolumeSource{
+						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "parent-logs"},
+					},
+				})
+			}
 			r := &WorkerPoolReconciler{
 				Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build(),
 				LogStore: config.LogStore{StoreType: tt.storeType,
 					FileSystem: config.FileSystemLogStoreConfig{BaseDir: "/logs"}},
 			}
 			spec := corev1.PodSpec{Containers: []corev1.Container{{Name: "worker"}}}
+			if tt.existing != "" {
+				spec.Volumes = []corev1.Volume{*volume.DeepCopy()}
+				if tt.existing != "volume-only" {
+					spec.Containers[0].VolumeMounts = []corev1.VolumeMount{mount}
+				}
+				switch tt.existing {
+				case "conflicting-volume":
+					spec.Volumes[0].PersistentVolumeClaim.ClaimName = "different-logs"
+				case "conflicting-mount":
+					spec.Containers[0].VolumeMounts[0].ReadOnly = true
+				}
+			}
 			err := r.configureWorkerLogStore(context.Background(), &spec)
 			if (err != nil) != tt.wantError {
 				t.Fatalf("unexpected log configuration result: %v", err)
@@ -76,6 +110,9 @@ func TestWorkerPoolLogStorage(t *testing.T) {
 				t.Fatalf("wrong log backend: %v", env)
 			}
 			if tt.storeType == "filesystem" {
+				if !reflect.DeepEqual(spec.SecurityContext, pod.Spec.SecurityContext) {
+					t.Fatal("worker did not preserve the controller non-root policy")
+				}
 				if env["LOG_DIR"].Value != "/logs" || !reflect.DeepEqual(spec.Volumes, []corev1.Volume{volume}) ||
 					!reflect.DeepEqual(spec.Containers[0].VolumeMounts, []corev1.VolumeMount{mount}) {
 					t.Fatalf("worker does not share the controller log directory: %+v", spec)

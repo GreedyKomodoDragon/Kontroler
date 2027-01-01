@@ -1817,6 +1817,12 @@ func (p *postgresDAGManager) MarkConnectingTasksAsSuspended(ctx context.Context,
                     JOIN Dependencies d ON tr.task_id = d.depends_on_task_id
                     JOIN DAG_Tasks dt ON d.task_id = dt.dag_task_id
                     WHERE tr.task_run_id = $2
+                      AND tr.run_id = $1 AND tr.status = 'failed'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM Task_Runs newer
+                          WHERE newer.run_id = tr.run_id AND newer.task_id = tr.task_id
+                            AND newer.task_run_id > tr.task_run_id
+                      )
 
                     UNION ALL
 

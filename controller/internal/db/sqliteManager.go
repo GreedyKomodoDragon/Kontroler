@@ -2101,9 +2101,19 @@ func (s *sqliteDAGManager) MarkConnectingTasksAsSuspended(ctx context.Context, d
 	rows.Close()
 
 	var startingTaskID int
-	if err := tx.QueryRowContext(ctx, `
-        SELECT task_id FROM Task_Runs WHERE task_run_id = ?;
-    `, taskRunId).Scan(&startingTaskID); err != nil {
+	err = tx.QueryRowContext(ctx, `
+        SELECT tr.task_id FROM Task_Runs tr
+        WHERE tr.task_run_id = ? AND tr.run_id = ? AND tr.status = 'failed'
+          AND NOT EXISTS (
+              SELECT 1 FROM Task_Runs newer
+              WHERE newer.run_id = tr.run_id AND newer.task_id = tr.task_id
+                AND newer.task_run_id > tr.task_run_id
+          );
+    `, taskRunId, dagRunId).Scan(&startingTaskID)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
 		return nil, fmt.Errorf("failed to get task id: %w", err)
 	}
 

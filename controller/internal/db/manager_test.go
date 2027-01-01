@@ -1928,7 +1928,7 @@ func testDAGManager_MarkConnectingTasksAsSuspended_single(t *testing.T, dm db.DB
 	require.Equal(t, 1, taskRunId)
 
 	require.NoError(t, dm.MarkTaskAsFailed(context.Background(), taskRunId))
-	tasksNames, err := dm.MarkConnectingTasksAsSuspended(context.Background(), 1, tasks[0].Id)
+	tasksNames, err := dm.MarkConnectingTasksAsSuspended(context.Background(), runId, taskRunId)
 	require.NoError(t, err)
 	require.Len(t, tasksNames, 3)
 	require.Contains(t, tasksNames, "task2")
@@ -1992,7 +1992,7 @@ func testDAGManager_MarkConnectingTasksAsSuspended_deduplicate_tasks(t *testing.
 	require.Equal(t, 1, taskRunId)
 
 	require.NoError(t, dm.MarkTaskAsFailed(context.Background(), taskRunId))
-	taskNames, err := dm.MarkConnectingTasksAsSuspended(context.Background(), 1, tasks[0].Id)
+	taskNames, err := dm.MarkConnectingTasksAsSuspended(context.Background(), runId, taskRunId)
 	require.NoError(t, err)
 	require.Len(t, taskNames, 3)
 	require.Contains(t, taskNames, "task2")
@@ -2072,7 +2072,7 @@ func testDAGManager_MarkConnectingTasksAsSuspended_overlapping_dependencies(t *t
 
 		// Fail first task and check suspended tasks
 		require.NoError(t, dm.MarkTaskAsFailed(context.Background(), start1TaskRun))
-		suspendedTasks1, err := dm.MarkConnectingTasksAsSuspended(context.Background(), runId, tasks[0].Id)
+		suspendedTasks1, err := dm.MarkConnectingTasksAsSuspended(context.Background(), runId, start1TaskRun)
 		require.NoError(t, err)
 		require.Len(t, suspendedTasks1, 3)
 		require.Contains(t, suspendedTasks1, "middle-1")
@@ -2081,7 +2081,7 @@ func testDAGManager_MarkConnectingTasksAsSuspended_overlapping_dependencies(t *t
 
 		// Fail second task and check additional suspended tasks
 		require.NoError(t, dm.MarkTaskAsFailed(context.Background(), start2TaskRun))
-		suspendedTasks2, err := dm.MarkConnectingTasksAsSuspended(context.Background(), runId, tasks[1].Id)
+		suspendedTasks2, err := dm.MarkConnectingTasksAsSuspended(context.Background(), runId, start2TaskRun)
 		require.NoError(t, err)
 		require.Len(t, suspendedTasks2, 1) // Should only contain middle-2 since shared-1 and end-1 are already suspended
 		require.Contains(t, suspendedTasks2, "middle-2")

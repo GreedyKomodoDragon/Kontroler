@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -40,12 +41,20 @@ func (r *WorkerPoolReconciler) configureWorkerLogStore(ctx context.Context, spec
 			return nil
 		case "filesystem":
 			baseDir := r.LogStore.FileSystem.BaseDir
-			for _, mount := range container.VolumeMounts {
+			var logMount *corev1.VolumeMount
+			for i := range container.VolumeMounts {
+				mount := &container.VolumeMounts[i]
 				rel, err := filepath.Rel(mount.MountPath, baseDir)
 				outsideLogDir := rel == ".." || strings.HasPrefix(rel, "../")
-				if err != nil || outsideLogDir || mount.ReadOnly || mount.SubPathExpr != "" {
+				if err != nil || outsideLogDir {
 					continue
 				}
+				if logMount == nil || len(filepath.Clean(mount.MountPath)) > len(filepath.Clean(logMount.MountPath)) {
+					logMount = mount
+				}
+			}
+			if logMount != nil && !logMount.ReadOnly && logMount.SubPathExpr == "" {
+				mount := *logMount
 				for _, volume := range controllerPod.Spec.Volumes {
 					if volume.Name != mount.Name || volume.PersistentVolumeClaim == nil {
 						continue
@@ -54,8 +63,32 @@ func (r *WorkerPoolReconciler) configureWorkerLogStore(ctx context.Context, spec
 						continue
 					}
 					worker.Env = append(worker.Env, corev1.EnvVar{Name: "LOG_DIR", Value: baseDir})
-					worker.VolumeMounts = append(worker.VolumeMounts, mount)
-					spec.Volumes = append(spec.Volumes, volume)
+					volumeExists := false
+					for _, existing := range spec.Volumes {
+						if existing.Name != volume.Name {
+							continue
+						}
+						if !reflect.DeepEqual(existing, volume) {
+							return fmt.Errorf("worker volume %q conflicts with the controller log volume", volume.Name)
+						}
+						volumeExists = true
+					}
+					mountExists := false
+					for _, existing := range worker.VolumeMounts {
+						if existing.MountPath != mount.MountPath {
+							continue
+						}
+						if !reflect.DeepEqual(existing, mount) {
+							return fmt.Errorf("worker mount at %q conflicts with the controller log mount", mount.MountPath)
+						}
+						mountExists = true
+					}
+					if !volumeExists {
+						spec.Volumes = append(spec.Volumes, volume)
+					}
+					if !mountExists {
+						worker.VolumeMounts = append(worker.VolumeMounts, mount)
+					}
 					if spec.SecurityContext == nil {
 						spec.SecurityContext = controllerPod.Spec.SecurityContext.DeepCopy()
 					}

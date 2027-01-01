@@ -13,5 +13,5 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 
 FROM gcr.io/distroless/static:nonroot
 COPY --from=builder /workspace/worker /worker
-USER nonroot
+USER 65532:65532
 ENTRYPOINT ["/worker"]

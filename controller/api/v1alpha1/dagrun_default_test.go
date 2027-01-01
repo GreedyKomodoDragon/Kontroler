@@ -9,6 +9,7 @@ import (
 
 func TestDagRunDefaultParameters(t *testing.T) {
 	for _, parameters := range [][]ParameterSpec{nil, {}, {{Name: "token", FromSecret: "task-secret"}}} {
+		expected := append([]ParameterSpec{}, parameters...)
 		run := &DagRun{Spec: DagRunSpec{DagName: "smoke", Parameters: parameters}}
 		if err := (&DagRun{}).Default(context.Background(), run); err != nil {
 			t.Fatal(err)
@@ -16,7 +17,7 @@ func TestDagRunDefaultParameters(t *testing.T) {
 		if run.Spec.Parameters == nil {
 			t.Fatal("default parameters must encode as an array rather than null")
 		}
-		if parameters != nil && !reflect.DeepEqual(run.Spec.Parameters, parameters) {
+		if !reflect.DeepEqual(run.Spec.Parameters, expected) {
 			t.Fatal("default changed supplied parameters")
 		}
 		encoded, err := json.Marshal(run.Spec)
